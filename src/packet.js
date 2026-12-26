@@ -71,7 +71,6 @@ export function buildPacket(fromPeerId, toPeerId, packetType, payload, opts = {}
  * @param {number} maxForwardCounter
  */
 export function bumpForward(fullMessage, maxForwardCounter) {
-  const dv = new DataView(fullMessage.buffer, fullMessage.byteOffset);
   const counter = fullMessage[10] + 1;
   if (counter > maxForwardCounter) return null;
   const out = fullMessage.slice();

@@ -16,11 +16,12 @@
  */
 import Long from 'long';
 import {
-  PEER_CENTER_TTL_MS, PEER_CENTER_MAX_ENTRIES, SESSION_TTL_MS,
+  PEER_CENTER_TTL_MS, PEER_CENTER_MAX_ENTRIES, PEER_CENTER_MAX_TOTAL, SESSION_TTL_MS,
   ROUTE_INFO_TTL_MS, ROUTE_INFO_UNREACHABLE_MS,
   MAX_ROUTES_PER_GROUP, MAX_ROUTE_INFO_BYTES,
+  MAX_SESSIONS_PER_GROUP, MAX_CONN_VERSIONS_PER_GROUP, CONN_VERSION_TTL_MS,
 } from './constants.js';
-import { randomU64Long, longToString } from './proto.js';
+import { protoTypes, randomU64Long, longToString } from './proto.js';
 import { generateNetworkDigest, bytesToHex, randomBytes } from './siphash.js';
 function nowTs() {
   const ms = Date.now();
@@ -69,6 +70,12 @@ export class PeerManager {
     // 取默认值，0 = 显式关闭（buildConfig 的 intOrZero 语义）
     if (this.config.maxRoutesPerGroup === undefined) this.config.maxRoutesPerGroup = MAX_ROUTES_PER_GROUP;
     if (this.config.maxRouteInfoBytes === undefined) this.config.maxRouteInfoBytes = MAX_ROUTE_INFO_BYTES;
+    if (this.config.maxSessionsPerGroup === undefined) this.config.maxSessionsPerGroup = MAX_SESSIONS_PER_GROUP;
+    if (this.config.maxConnVersionsPerGroup === undefined) this.config.maxConnVersionsPerGroup = MAX_CONN_VERSIONS_PER_GROUP;
+    if (this.config.connVersionTtlMs === undefined) this.config.connVersionTtlMs = CONN_VERSION_TTL_MS;
+    if (this.config.peerCenterMaxTotal === undefined) this.config.peerCenterMaxTotal = PEER_CENTER_MAX_TOTAL;
+    this._peerCenterTotal = 0;
+    this._peerCenterSeq = 0;
     /** @type {Map<string, {peers:Map<number,WebSocket>, infos:Map<number,object>, rawInfos:Map<number,Uint8Array>, connVersions:Map<number,number>, sessions:Map<number,object>, peerCenter:object}>} */
     this.groups = new Map();
     /** @type {Map<string,string>} networkName -> digestHex（仅 strictDigest 模式使用） */
@@ -150,6 +157,7 @@ export class PeerManager {
         infoUpdatedAt: new Map(), // 幽灵防线：pid -> 最后接受该条目的服务端时间
         infoReporters: new Map(), // 幽灵防线：pid -> Set(上报该 transit 条目的在线节点)
         connVersions: new Map(),
+        connVersionTouch: new Map(), // 与版本值分离，保持协议/旧快照中的数值语义
         sessions: new Map(),
         // PeerCenter：digest 缓存 + 脏标——dirty=false 时
         // GetGlobalPeerMap 缓存命中不再重建快照/重算 SHA-256
@@ -260,12 +268,44 @@ export class PeerManager {
   bumpAllConnVersions(groupKey) {
     const g = this.getGroup(groupKey);
     if (!g) return;
+    const now = Date.now();
     const ids = new Set(g.peers.keys());
     for (const pid of g.infos.keys()) ids.add(pid);
     ids.add(this.config.serverPeerId);
     for (const pid of ids) {
       g.connVersions.set(pid, (g.connVersions.get(pid) || 0) + 1);
+      g.connVersionTouch.set(pid, now);
     }
+    this._boundConnVersions(g, now);
+  }
+
+  _boundConnVersions(g, now = Date.now()) {
+    const active = new Set([...g.peers.keys(), ...g.infos.keys(), this.config.serverPeerId]);
+    let evicted = 0;
+    const ttl = this.config.connVersionTtlMs;
+    if (ttl > 0) {
+      for (const [pid, touched] of g.connVersionTouch) {
+        if (!active.has(pid) && now - touched > ttl) {
+          g.connVersions.delete(pid);
+          g.connVersionTouch.delete(pid);
+          evicted += 1;
+        }
+      }
+    }
+    const cap = this.config.maxConnVersionsPerGroup;
+    if (cap > 0 && g.connVersions.size > cap) {
+      const historical = Array.from(g.connVersions.keys())
+        .filter((pid) => !active.has(pid))
+        .sort((a, b) => (g.connVersionTouch.get(a) || 0) - (g.connVersionTouch.get(b) || 0));
+      for (const pid of historical) {
+        if (g.connVersions.size <= cap) break;
+        g.connVersions.delete(pid);
+        g.connVersionTouch.delete(pid);
+        evicted += 1;
+      }
+    }
+    if (evicted) this._emit({ kind: 'conn-version-evicted', groupKey: this._keyOfGroup(g), count: evicted });
+    return evicted;
   }
 
   // ---------- peer 信息 ----------
@@ -297,9 +337,12 @@ export class PeerManager {
     // 上限 768B 留 3× 余量）。
     const capBytes = this.config.maxRouteInfoBytes;
     if (capBytes > 0) {
-      const oversize = (rawBytes != null && rawBytes.length > capBytes)
-        || (info.hostname != null && String(info.hostname).length > capBytes);
-      if (oversize) return { isNew: false, changed: false, rejected: true, oversized: true };
+      // raw 与对象降级路径执行同一“完整条目”预算；hostname 只是其中一个字段，
+      // 不能再让 raw=null 时的 easytierVersion/未知字段绕过限制。
+      const encodedLength = rawBytes != null
+        ? rawBytes.length
+        : protoTypes().RoutePeerInfo.encode(info).finish().length;
+      if (encodedLength > capBytes) return { isNew: false, changed: false, rejected: true, oversized: true };
     }
     // 分组条目总量上限：transit/幽灵条目的总量闸门，同时
     // 是出站全量推送的体积上界。新增条目超限拒绝，已有条目的刷新不受影响。
@@ -327,7 +370,7 @@ export class PeerManager {
       g.infos.set(pid, info);
       g.infoSource.set(pid, source);
       g.infoUpdatedAt.set(pid, now);
-      if (rawBytes) g.rawInfos.set(pid, rawBytes);
+      if (rawBytes) g.rawInfos.set(pid, rawBytes.slice());
       if (source === 'transit') {
         g.infoReporters.set(pid, reporterPid != null ? new Set([reporterPid]) : new Set());
       }
@@ -347,7 +390,7 @@ export class PeerManager {
       g.infoSource.set(pid, 'direct');
       g.infoUpdatedAt.set(pid, now);
       g.infoReporters.delete(pid);
-      if (rawBytes) g.rawInfos.set(pid, rawBytes);
+      if (rawBytes) g.rawInfos.set(pid, rawBytes.slice());
       else g.rawInfos.delete(pid);
       this._emit({ kind: 'route-add', groupKey, peerId: pid, source, replaced: 'transit' });
       return { isNew: false, changed: true, rejected: false };
@@ -371,7 +414,7 @@ export class PeerManager {
         if (reporterPid != null) reporters.add(reporterPid);
       }
       if (rawBytes) {
-        g.rawInfos.set(pid, rawBytes);
+        g.rawInfos.set(pid, rawBytes.slice());
       } else {
         g.rawInfos.delete(pid); // 无法保留原始字节时退回对象路径
       }
@@ -386,12 +429,18 @@ export class PeerManager {
    * PeerCenter 可达判定：任一新鲜上报将 pid 列为其直连节点则视为可达。
    * （等价官方 topology_peer_reachable —— 本中继以 PeerCenter 直连表为拓扑）
    */
-  _peerCenterReachable(g, pid, now) {
+  _buildReachability(g, now) {
+    const reachable = new Set();
     for (const e of g.peerCenter.globalPeerMap.values()) {
       if (now - (e.lastSeen || 0) > PEER_CENTER_TTL_MS) continue;
-      if (e.directPeers && Object.prototype.hasOwnProperty.call(e.directPeers, pid)) return true;
+      for (const pid of Object.keys(e.directPeers || {})) reachable.add(pid);
     }
-    return false;
+    return reachable;
+  }
+
+  _peerCenterReachable(g, pid, now, reachable = null) {
+    if (reachable) return reachable.has(String(pid));
+    return this._buildReachability(g, now).has(String(pid));
   }
 
   /**
@@ -407,6 +456,7 @@ export class PeerManager {
     const out = [];
     for (const [gk, g] of this.groups) {
       const removed = [];
+      const reachable = g.infos.size ? this._buildReachability(g, now) : null;
       for (const pid of g.infos.keys()) {
         if (g.peers.has(pid)) continue; // 在线节点由连接生命周期管理
         const age = now - (g.infoUpdatedAt.get(pid) ?? now);
@@ -414,7 +464,7 @@ export class PeerManager {
           removed.push(pid);
           continue;
         }
-        if (age > this.config.routeInfoUnreachableMs && !this._peerCenterReachable(g, pid, now)) {
+        if (age > this.config.routeInfoUnreachableMs && !this._peerCenterReachable(g, pid, now, reachable)) {
           removed.push(pid);
         }
       }
@@ -462,6 +512,17 @@ export class PeerManager {
     const g = this.ensureGroup(groupKey);
     let s = g.sessions.get(peerId);
     if (!s && create) {
+      const cap = this.config.maxSessionsPerGroup;
+      if (cap > 0 && g.sessions.size >= cap) {
+        let oldest = null;
+        for (const [pid, candidate] of g.sessions) {
+          if (!oldest || candidate.lastTouch < oldest[1].lastTouch) oldest = [pid, candidate];
+        }
+        if (oldest) {
+          g.sessions.delete(oldest[0]);
+          this._emit({ kind: 'session-capped', groupKey, peerId: oldest[0], cap });
+        }
+      }
       s = {
         mySessionId: null, // 本端（服务端）会话 id，按连接存在；此处缓存最近一次
         dstSessionId: null, // 对端会话 id
@@ -520,7 +581,8 @@ export class PeerManager {
   buildRoutePush(groupKey, targetPeerId, forceFull, weAreInitiator, serverSessionId) {
     const g = this.ensureGroup(groupKey);
     const session = this.getSession(groupKey, targetPeerId, true);
-    session.mySessionId = serverSessionId;
+    const effectiveSessionId = serverSessionId || randomU64Long();
+    const pendingVersions = new Map();
     const fullSync = forceFull || !session.dstSessionId;
 
     // 候选 peer 集合：已连接 + 已知信息 + 目标自身 + 服务端
@@ -535,14 +597,14 @@ export class PeerManager {
 
     // 1) 增量 peer_infos（server 自身 + 已上报的客户端信息；不发 stub）
     const items = [];
-    if (fullSync) session.sentVersions.delete(this.config.serverPeerId);
     {
       const serverInfo = this.buildServerInfo();
       const ver = Number(serverInfo.version) || 0;
-      const sent = fullSync ? -1 : session.sentVersions.get(this.config.serverPeerId) ?? -1;
-      if (ver > sent) {
+      const routeId = longToString(serverInfo.peerRouteId);
+      const sent = fullSync ? null : session.sentVersions.get(this.config.serverPeerId);
+      if (!sent || sent.routeId !== routeId || ver > sent.version) {
         items.push({ info: serverInfo, raw: null });
-        session.sentVersions.set(this.config.serverPeerId, ver);
+        pendingVersions.set(this.config.serverPeerId, { version: ver, routeId });
       }
     }
     for (const pid of sortedIds) {
@@ -550,10 +612,11 @@ export class PeerManager {
       const info = g.infos.get(pid);
       if (!info) continue;
       const ver = Number(info.version) || 0;
-      const sent = fullSync ? -1 : session.sentVersions.get(pid) ?? -1;
-      if (ver > sent) {
+      const routeId = longToString(info.peerRouteId);
+      const sent = fullSync ? null : session.sentVersions.get(pid);
+      if (!sent || sent.routeId !== routeId || ver > sent.version) {
         items.push({ info, raw: g.rawInfos.get(pid) ?? null });
-        session.sentVersions.set(pid, ver);
+        pendingVersions.set(pid, { version: ver, routeId });
       }
     }
 
@@ -580,7 +643,6 @@ export class PeerManager {
     const bitmapSig = peerIdVersions.map((p) => `${p.peerId}:${p.version}`).join(',') + '|' + bytesToHex(bitmap);
     let connBitmap = null;
     if (fullSync || bitmapSig !== session.lastBitmapSig) {
-      session.lastBitmapSig = bitmapSig;
       connBitmap = { peerIds: peerIdVersions, bitmap };
     }
 
@@ -590,9 +652,8 @@ export class PeerManager {
     );
     const foreignSig = foreignPeerIds.join(',');
     let foreignNetworkInfos = null;
+    const nextForeignVer = session.foreignVer + 1;
     if (fullSync || foreignSig !== session.lastForeignSig) {
-      session.lastForeignSig = foreignSig;
-      session.foreignVer += 1;
       foreignNetworkInfos = {
         infos: [
           {
@@ -603,7 +664,7 @@ export class PeerManager {
             value: {
               foreignPeerIds,
               lastUpdate: nowTs(),
-              version: session.foreignVer,
+              version: nextForeignVer,
               networkSecretDigest: new Uint8Array(32),
               myPeerIdForThisNetwork: this.config.serverPeerId,
             },
@@ -616,11 +677,22 @@ export class PeerManager {
 
     return {
       myPeerId: this.config.serverPeerId,
-      mySessionId: session.mySessionId,
+      mySessionId: effectiveSessionId,
       isInitiator: !!weAreInitiator,
       items,
       connBitmap,
       foreignNetworkInfos,
+      // 发送状态只能在 room._send 实际成功后提交；硬闸丢帧/异常时保留下次重试依据。
+      commit: () => {
+        session.mySessionId = effectiveSessionId;
+        if (fullSync) session.sentVersions.delete(this.config.serverPeerId);
+        for (const [pid, ver] of pendingVersions) session.sentVersions.set(pid, ver);
+        if (connBitmap) session.lastBitmapSig = bitmapSig;
+        if (foreignNetworkInfos) {
+          session.lastForeignSig = foreignSig;
+          session.foreignVer = nextForeignVer;
+        }
+      },
     };
   }
 
@@ -629,7 +701,6 @@ export class PeerManager {
   getPeerCenter(groupKey) {
     this._maybeCleanPeerCenter();
     const g = this.ensureGroup(groupKey);
-    g.peerCenter.lastTouch = Date.now();
     return g.peerCenter;
   }
 
@@ -642,28 +713,59 @@ export class PeerManager {
     for (const g of this.groups.values()) {
       for (const [pid, e] of g.peerCenter.globalPeerMap) {
         if (now - (e.lastSeen || 0) > PEER_CENTER_TTL_MS) {
-          g.peerCenter.globalPeerMap.delete(pid);
-          g.peerCenter.dirty = true; // 缓存失效（脏标）
+          this._deletePeerCenterEntry(g, pid);
           this._emit({ kind: 'pc-remove', groupKey: this._keyOfGroup(g), peerId: Number(pid), cause: 'expire' });
         }
       }
     }
   }
 
+  _deletePeerCenterEntry(g, pid) {
+    if (!g.peerCenter.globalPeerMap.delete(String(pid))) return false;
+    this._peerCenterTotal = Math.max(0, this._peerCenterTotal - 1);
+    g.peerCenter.digest = '0';
+    g.peerCenter.dirty = true;
+    return true;
+  }
+
+  /** 只在达到容量闸时线性扫描；groupKey 为空表示跨整个房间找最旧条目。 */
+  _evictOldestPeerCenter(groupKey = null) {
+    let oldest = null;
+    for (const [gk, g] of this.groups) {
+      if (groupKey !== null && gk !== groupKey) continue;
+      for (const [pid, entry] of g.peerCenter.globalPeerMap) {
+        const older = !oldest
+          || (entry.lastSeen || 0) < (oldest.entry.lastSeen || 0)
+          || ((entry.lastSeen || 0) === (oldest.entry.lastSeen || 0)
+            && (entry._order || 0) < (oldest.entry._order || 0));
+        if (older) oldest = { groupKey: gk, g, pid, entry };
+      }
+    }
+    if (!oldest) return false;
+    this._deletePeerCenterEntry(oldest.g, oldest.pid);
+    this._emit({
+      kind: 'pc-remove', groupKey: oldest.groupKey, peerId: Number(oldest.pid), cause: 'cap',
+    });
+    return true;
+  }
+
   reportPeers(groupKey, myPeerId, peerInfo) {
     const pc = this.getPeerCenter(groupKey);
-    const isNew = !pc.globalPeerMap.has(String(myPeerId));
-    pc.globalPeerMap.set(String(myPeerId), {
+    const key = String(myPeerId);
+    const isNew = !pc.globalPeerMap.has(key);
+    const totalCap = this.config.peerCenterMaxTotal;
+    if (isNew && totalCap > 0 && this._peerCenterTotal >= totalCap) {
+      this._evictOldestPeerCenter();
+    }
+    pc.globalPeerMap.set(key, {
       directPeers: (peerInfo && peerInfo.directPeers) || {},
       lastSeen: Date.now(),
+      _order: ++this._peerCenterSeq, // 同毫秒上报也按真实先后淘汰，避免偏向某个分组
     });
-    // v1.7 复核修复：条目总数上限——超出按 lastSeen 最旧淘汰（B10 后会话态
-    // 路径可从任意非直连身份持续建条目，此裁剪兜底内存放大面）
+    if (isNew) this._peerCenterTotal += 1;
+    // 分组上限与跨分组房间上限是独立防线；两者都只线性淘汰最旧项。
     if (pc.globalPeerMap.size > PEER_CENTER_MAX_ENTRIES) {
-      const entries = [...pc.globalPeerMap.entries()]
-        .sort((a, b) => (a[1].lastSeen || 0) - (b[1].lastSeen || 0));
-      const drop = entries.length - PEER_CENTER_MAX_ENTRIES;
-      for (let i = 0; i < drop; i++) pc.globalPeerMap.delete(entries[i][0]);
+      this._evictOldestPeerCenter(groupKey);
     }
     pc.digest = '0'; // 失效缓存
     pc.dirty = true; // 脏标：下次 GetGlobalPeerMap 重建快照与摘要
@@ -677,13 +779,34 @@ export class PeerManager {
    * ReportPeers 上报的直连表，服务端不做合成/推断 —— 客户端的
    * RouteCostCalculator 用 latency_ms 计算路由代价，合成数据会污染代价计算。
    */
-  buildGlobalPeerMapSnapshot(groupKey) {
+  buildGlobalPeerMapSnapshot(groupKey, budget = null) {
     const g = this.ensureGroup(groupKey);
     const pc = g.peerCenter;
     const out = {};
-    for (const [key, entry] of pc.globalPeerMap) {
-      out[key] = { directPeers: { ...(entry.directPeers || {}) } };
+    const maxEntries = budget && budget.maxEntries > 0 ? budget.maxEntries : Infinity;
+    const maxDirectTotal = budget && budget.maxDirectTotal > 0 ? budget.maxDirectTotal : Infinity;
+    let directTotal = 0;
+    let entryCount = 0;
+    let truncated = false;
+    const entries = Array.from(pc.globalPeerMap.entries());
+    if (budget) entries.sort((a, b) => (b[1].lastSeen || 0) - (a[1].lastSeen || 0));
+    for (const [key, entry] of entries) {
+      if (entryCount >= maxEntries) { truncated = true; break; }
+      const directPeers = {};
+      const sourceEntries = Object.entries(entry.directPeers || {});
+      let copied = 0;
+      for (const [pid, info] of sourceEntries) {
+        if (directTotal >= maxDirectTotal) { truncated = true; break; }
+        directPeers[pid] = info;
+        directTotal += 1;
+        copied += 1;
+      }
+      if (copied !== sourceEntries.length) truncated = true;
+      out[key] = { directPeers };
+      entryCount += 1;
     }
+    // 非枚举元数据不会进入 protobuf；调用方用它区分“全量可缓存”与“本次截断视图”。
+    Object.defineProperty(out, '__truncated', { value: truncated, enumerable: false });
     return out;
   }
 
@@ -700,6 +823,7 @@ export class PeerManager {
     if (!g) return { existed: false, peerIds: [], networkName: networkNameOfKey(groupKey) };
     const networkName = g.networkName || networkNameOfKey(groupKey);
     const peerIds = Array.from(g.peers.keys());
+    this._peerCenterTotal = Math.max(0, this._peerCenterTotal - g.peerCenter.globalPeerMap.size);
     this.groups.delete(groupKey);
     const regDigest = this.digestRegistry.get(networkName);
     if (regDigest && `${networkName}:${regDigest}` === groupKey) {
@@ -776,7 +900,7 @@ export class PeerManager {
     for (const raw of peerIds || []) {
       const pid = Number(raw);
       if (!Number.isInteger(pid) || pid <= 0) continue;
-      if (g.peerCenter.globalPeerMap.delete(String(pid))) {
+      if (this._deletePeerCenterEntry(g, pid)) {
         removed.push(pid);
         this._emit({ kind: 'pc-remove', groupKey, peerId: pid, cause: 'admin' });
       }
@@ -866,11 +990,12 @@ export class PeerManager {
       for (const [gk, g] of this.groups) {
         if (groupFilter && gk !== groupFilter) continue;
         const networkName = g.networkName || networkNameOfKey(gk);
+        const reachableSet = g.infos.size ? this._buildReachability(g, now) : null;
         for (const [pid, info] of g.infos) {
           const source = g.infoSource.get(pid) || 'direct';
           const connected = g.peers.has(pid);
           const ageMs = now - (g.infoUpdatedAt.get(pid) ?? now);
-          const reachable = connected || this._peerCenterReachable(g, pid, now);
+          const reachable = connected || this._peerCenterReachable(g, pid, now, reachableSet);
           const isGhost = !connected && !reachable
             && ageMs > this.config.routeInfoUnreachableMs;
           if (source === 'direct') direct += 1; else transit += 1;
@@ -950,11 +1075,12 @@ export class PeerManager {
     for (const g of this.groups.values()) {
       if (g.peers.size === 0) emptyGroups += 1;
       peerCenterTotal += g.peerCenter.globalPeerMap.size;
+      const reachable = g.infos.size ? this._buildReachability(g, now) : null;
       for (const pid of g.infos.keys()) {
         routesTotal += 1;
         if (g.infoSource.get(pid) === 'direct') routesDirect += 1; else routesTransit += 1;
         if (!g.peers.has(pid)
-          && !this._peerCenterReachable(g, pid, now)
+          && !this._peerCenterReachable(g, pid, now, reachable)
           && now - (g.infoUpdatedAt.get(pid) ?? now) > this.config.routeInfoUnreachableMs) {
           routesGhost += 1;
         }
@@ -984,14 +1110,14 @@ export class PeerManager {
    */
   toPersisted(opts = null) {
     const dropRaw = !!(opts && opts.dropRaw);
-    const trim = opts && Number.isInteger(opts.trimEntries) && opts.trimEntries > 0
-      ? opts.trimEntries : 0;
+    const trim = opts && Number.isInteger(opts.trimEntries) && opts.trimEntries >= 0
+      ? opts.trimEntries : null;
     const id = this.ensureServerIdentity();
     const groups = {};
     for (const [gk, g] of this.groups) {
-      if (g.infos.size === 0) continue;
+      if (g.infos.size === 0 && g.connVersions.size === 0) continue;
       let entries = Array.from(g.infos);
-      if (trim && entries.length > trim) {
+      if (trim !== null && entries.length > trim) {
         entries.sort((a, b) =>
           (g.infoUpdatedAt.get(b[0]) ?? 0) - (g.infoUpdatedAt.get(a[0]) ?? 0));
         entries = entries.slice(0, trim);
@@ -1008,16 +1134,24 @@ export class PeerManager {
         if (reporters && reporters.size) entry.reporters = Array.from(reporters);
         infos[String(pid)] = entry;
       }
+      const connVersions = {};
+      const connVersionTouch = {};
+      for (const [pid, version] of g.connVersions) {
+        connVersions[String(pid)] = version;
+        connVersionTouch[String(pid)] = g.connVersionTouch.get(pid) || 0;
+      }
       groups[gk] = {
         infos,
         networkName: g.networkName || networkNameOfKey(gk),
         emptySince: g.peers.size === 0 ? (g.emptySince ?? Date.now()) : null,
+        connVersions,
+        connVersionTouch,
       };
     }
     const digests = {};
     for (const [name, hex] of this.digestRegistry) digests[name] = hex;
     return {
-      v: 4,
+      v: 5,
       server: {
         instId: id.instId,
         peerRouteId: longToString(id.peerRouteId),
@@ -1068,6 +1202,17 @@ export class PeerManager {
           } else if (source === 'transit') {
             group.infoReporters.set(pid, new Set());
           }
+        }
+        // v5：恢复有界连接版本历史；与休眠期间已恢复连接产生的版本取最大值，禁止回退。
+        if (version >= 5) {
+          for (const [pidStr, value] of Object.entries(g.connVersions || {})) {
+            const pid = Number(pidStr);
+            const savedVersion = Number(value);
+            if (!Number.isInteger(pid) || !Number.isFinite(savedVersion)) continue;
+            group.connVersions.set(pid, Math.max(group.connVersions.get(pid) || 0, savedVersion));
+            group.connVersionTouch.set(pid, Number(g.connVersionTouch?.[pidStr]) || Date.now());
+          }
+          this._boundConnVersions(group);
         }
         // v4：恢复空分组计时（该分组若当前无在线节点）
         if (group.peers.size === 0) {

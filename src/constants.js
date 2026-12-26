@@ -76,9 +76,20 @@ export const PEER_CENTER_TTL_MS = 180_000;
  * ——按 lastSeen 最旧淘汰兜底内存放大面。
  */
 export const PEER_CENTER_MAX_ENTRIES = 4096;
+/**
+ * PeerCenter 房间级总条目上限（跨分组）。分组上限与房间上限是两道独立闸门；
+ * 改大任何一个都必须重新核算内存：4096 × 32 个直连项约占 9 MB。
+ */
+export const PEER_CENTER_MAX_TOTAL = 4096;
 
 /** 会话（路由同步 session）空闲过期（毫秒） */
 export const SESSION_TTL_MS = 3 * 60_000;
+/** 每分组路由会话硬上限；超出淘汰最久未使用项，防止非直连身份制造无界状态 */
+export const MAX_SESSIONS_PER_GROUP = 512;
+/** 每分组连接版本历史上限；活跃 peer/route 优先保留，历史项按 LRU 淘汰 */
+export const MAX_CONN_VERSIONS_PER_GROUP = 512;
+/** 非活跃连接版本历史保留时间（与路由死亡老化同量级） */
+export const CONN_VERSION_TTL_MS = 3_660_000;
 
 /**
  * 路由条目老化（对齐官方 peer_ospf_route.rs::clear_expired_peer 语义）：
@@ -99,7 +110,7 @@ export const GROUP_AUTO_DELETE_MS = 60_000;
 // 资源滥用防线（v1.6.0）：
 // 全部为处理途中的同步检查——零新增请求路径 / KV 键 / 定时器，免费额度零开销。
 // 上限经 env 可配（0 = 关闭该防线），默认值对合法客户端留数倍余量：
-// 默认房间 64 peer / 分组 32 peer（部署手册 §5.3）。
+// 代码缺省房间 64 peer / 分组 32 peer；发行配置房间 128 peer（部署手册 §5.3）。
 //
 // 上限自洽不变量（看护用例锁定，运维改大配置时 room 启动日志 warn 提醒）：
 //   MAX_ROUTES_PER_GROUP × MAX_ROUTE_INFO_BYTES = 128 × 768 = 96 KiB
@@ -112,10 +123,13 @@ export const MAX_SYNC_ITEMS = 256;
 export const MAX_ROUTE_INFO_BYTES = 768;
 /** 每分组路由条目总数上限：transit/幽灵条目的总量闸门，兼作出站全量推送的体积上界 */
 export const MAX_ROUTES_PER_GROUP = 128;
-/** ReportPeers 单上报者 directPeers 条目上限：控制 GetGlobalPeerMap 响应体积 */
-export const MAX_DIRECT_PEERS_REPORT = 64;
+/** ReportPeers 单上报者 directPeers 条目上限：控制 GetGlobalPeerMap 响应体积与房间内存 */
+export const MAX_DIRECT_PEERS_REPORT = 32;
 /** 全量重推最小间隔（毫秒）：会话重置与 GetGlobalPeerMap 全量响应共用的每连接冷却 */
 export const FULL_RESYNC_COOLDOWN_MS = 1000;
+/** 路由变更出站令牌桶：每连接突发容量与回填速率；0 = 关闭对应限制 */
+export const ROUTE_SYNC_BURST_BYTES = 262_144;
+export const ROUTE_SYNC_RATE_BYTES_PER_SEC = 65_536;
 /** 握手网络名长度上限：超长网络名会直接进 groupKey/持久化 */
 export const MAX_NETWORK_NAME_BYTES = 128;
 
@@ -206,8 +220,24 @@ export const SHED_CHECK_MS = 15 * 60_000;
  * 路径采信该头（WS 升级路径忽略，防客户端伪造）。
  */
 export const ROOM_HEADER_INTERNAL = 'x-etcf-room';
+/** 多房间共享黑名单/额度的单写控制实例；客户端房间选择禁止占用此保留名 */
+export const GLOBAL_CONTROL_ROOM_ID = '__etcf_global_control__';
 /** 边缘层 shed 标记读缓存 TTL（与 IP_BLOCK_CACHE_MS 同量级；读失败维持上次值） */
 export const SHED_EDGE_CACHE_MS = 30_000;
+/**
+ * 免费计划每日请求额度（v1.7.1 修复从 room.js 移至此处供 DO 与边缘层共用）：
+ * Workers 入站请求与 Durable Objects 请求是【两堵独立的墙】——官方定价明确
+ * DO 请求含 HTTP 请求、RPC、WebSocket 消息（入站按 20:1 折算）与 alarm 调用，
+ * 各自 100,000/天、UTC 0 点复位。shed 口径取两维较大值（宁误 shed 不漏 shed）。
+ */
+export const FREE_DAILY_REQUESTS = 100_000;
+/**
+ * 边缘独立 shed 键自过期 TTL（v1.7.1 修复）：Worker 边缘层只写 `shed:edge`
+ * 一键（2 小时自过期）——DO 在写 `shed:active` 前已死亡（突刺越限）时，
+ * 边缘防线仍独立成立，且不依赖 DO alarm 链存活即可自愈（复位后最多 2h
+ * 边缘自动放行新连接，DO 复活后由 85% 滞回接管清除）。
+ */
+export const SHED_EDGE_KV_TTL_SEC = 2 * 3600;
 
 // ---------------------------------------------------------------------------
 // 限流违规自动临时拉黑（v1.7 C4）：4008 断开不拉黑时，攻击/故障客户端可无限
@@ -221,3 +251,11 @@ export const AUTO_BLACKLIST_KILLS = 5;
 export const AUTO_BLACKLIST_WINDOW_MS = 10 * 60_000;
 /** 观察窗按 IP 分桶的容量上限（FIFO 驱逐最旧，防轮换 IP 撑爆 DO 内存） */
 export const AUTO_BLACKLIST_WINDOW_MAX_IPS = 1_000;
+
+// ---------------------------------------------------------------------------
+// 多房间全局黑名单协调（内部常量，不暴露 env）：
+// 无 KV 部署也可把本房间操作交给控制 DO；空闲时 60s 起步，活动持续时指数退避
+// 到 15 分钟，静默 15 分钟后的新操作重新从 60s 开始。
+// ---------------------------------------------------------------------------
+export const GLOBAL_BL_FLUSH_MS = 60_000;
+export const GLOBAL_BL_FLUSH_MAX_MS = 15 * 60_000;

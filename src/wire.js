@@ -95,9 +95,10 @@ function concat(...parts) {
  * @returns {Array<{fieldNumber:number, wireType:number, varint?:bigint, bytes?:Uint8Array, start:number, end:number}>}
  *          解析失败返回 null（非法输入，调用方应忽略整个包）。
  */
-export function parseWireFields(buf) {
+function parseWireFieldsEx(buf, shouldStop = null) {
   const fields = [];
   let pos = 0;
+  const fail = () => ({ fields: null, stopped: false });
   const readVarint = () => {
     let shift = 0n;
     let result = 0n;
@@ -114,49 +115,85 @@ export function parseWireFields(buf) {
   while (pos < buf.length) {
     const start = pos;
     const key = readVarint();
-    if (key == null) return null;
+    if (key == null) return fail();
     const fieldNumber = Number(key >> 3n);
     const wireType = Number(key & 7n);
-    if (fieldNumber === 0) return null;
+    if (fieldNumber === 0) return fail();
 
     let varint;
     let bytes;
     switch (wireType) {
       case WT_VARINT: {
         const v = readVarint();
-        if (v == null) return null;
+        if (v == null) return fail();
         varint = v;
         break;
       }
       case WT_I64:
-        if (pos + 8 > buf.length) return null;
+        if (pos + 8 > buf.length) return fail();
         bytes = buf.subarray(pos, pos + 8);
         pos += 8;
         break;
       case WT_LEN: {
         const len = readVarint();
-        if (len == null || len > BigInt(buf.length - pos)) return null;
+        if (len == null || len > BigInt(buf.length - pos)) return fail();
         const n = Number(len);
         bytes = buf.subarray(pos, pos + n);
         pos += n;
         break;
       }
       case WT_I32:
-        if (pos + 4 > buf.length) return null;
+        if (pos + 4 > buf.length) return fail();
         bytes = buf.subarray(pos, pos + 4);
         pos += 4;
         break;
       default:
-        return null; // group 等已废弃类型
+        return fail(); // group 等已废弃类型
     }
-    fields.push({ fieldNumber, wireType, varint, bytes, start, end: pos });
+    const field = { fieldNumber, wireType, varint, bytes, start, end: pos };
+    fields.push(field);
+    if (shouldStop && shouldStop(field)) return { fields, stopped: true };
   }
-  return fields;
+  return { fields, stopped: false };
+}
+
+export function parseWireFields(buf) {
+  return parseWireFieldsEx(buf).fields;
 }
 
 // ---------------------------------------------------------------------------
 // RoutePeerInfo 原始字节提取 / 注入
 // ---------------------------------------------------------------------------
+
+/**
+ * 有界预扫描 SyncRouteInfoRequest：在 protobuf 构造完整对象树之前计数，
+ * 同时提取可复用的 raw 条目。maxItems>0 时最多保留 maxItems+1 个字段对象。
+ * 无法解析时 itemCount=null，调用方保留原 protobuf 错误处理路径。
+ */
+export function inspectSyncRouteInfo(syncReqBytes, maxItems = 0) {
+  const top = parseWireFieldsEx(syncReqBytes).fields;
+  if (!top) return { itemCount: null, rawItems: null, overflow: false };
+  const peerInfosFields = top.filter((f) => f.fieldNumber === SYNC_REQ_PEER_INFOS && f.wireType === WT_LEN);
+  if (!peerInfosFields.length) return { itemCount: 0, rawItems: [], overflow: false };
+  let itemCount = 0;
+  let rawValid = true;
+  const rawItems = [];
+  // protobufjs 对重复出现的 singular message 字段执行 merge；预扫描必须同样
+  // 遍历全部出现，raw 条目按 wire 顺序拼接，不能只检查第一段。
+  for (const peerInfosField of peerInfosFields) {
+    const scanned = parseWireFieldsEx(peerInfosField.bytes, (f) => {
+      if (f.fieldNumber === ROUTE_PEER_INFOS_ITEM && f.wireType === WT_LEN) itemCount += 1;
+      else rawValid = false;
+      return maxItems > 0 && itemCount > maxItems;
+    });
+    if (!scanned.fields) return { itemCount: null, rawItems: null, overflow: false };
+    if (rawValid) rawItems.push(...scanned.fields.map((f) => f.bytes));
+    if (maxItems > 0 && itemCount > maxItems) {
+      return { itemCount, rawItems: null, overflow: true };
+    }
+  }
+  return { itemCount, rawItems: rawValid ? rawItems : null, overflow: false };
+}
 
 /**
  * 从 SyncRouteInfoRequest 编码字节中提取每个 RoutePeerInfo 的原始字节。
@@ -165,18 +202,7 @@ export function parseWireFields(buf) {
  * @returns {Uint8Array[]|null}
  */
 export function extractRawPeerInfos(syncReqBytes) {
-  const top = parseWireFields(syncReqBytes);
-  if (!top) return null;
-  const peerInfosField = top.find((f) => f.fieldNumber === SYNC_REQ_PEER_INFOS && f.wireType === WT_LEN);
-  if (!peerInfosField) return [];
-  const items = parseWireFields(peerInfosField.bytes);
-  if (!items) return null;
-  const out = [];
-  for (const f of items) {
-    if (f.fieldNumber !== ROUTE_PEER_INFOS_ITEM || f.wireType !== WT_LEN) return null;
-    out.push(f.bytes);
-  }
-  return out;
+  return inspectSyncRouteInfo(syncReqBytes).rawItems;
 }
 
 /**
@@ -198,17 +224,9 @@ export function buildSyncRouteInfoRequestBytes(parts) {
     chunks.push(varintField(SYNC_REQ_IS_INITIATOR, 1));
   }
   if (parts.peerInfoItems && parts.peerInfoItems.length > 0) {
-    // RoutePeerInfos { items: repeated field 1 }
-    let innerLen = 0;
-    for (const it of parts.peerInfoItems) innerLen += lenDelim(ROUTE_PEER_INFOS_ITEM, it).length;
-    const inner = new Uint8Array(innerLen);
-    let off = 0;
-    for (const it of parts.peerInfoItems) {
-      const c = lenDelim(ROUTE_PEER_INFOS_ITEM, it);
-      inner.set(c, off);
-      off += c.length;
-    }
-    chunks.push(lenDelim(SYNC_REQ_PEER_INFOS, inner));
+    // RoutePeerInfos { items: repeated field 1 }：每条只编码一次，复用 chunk 求长与拼接。
+    const itemChunks = parts.peerInfoItems.map((it) => lenDelim(ROUTE_PEER_INFOS_ITEM, it));
+    chunks.push(lenDelim(SYNC_REQ_PEER_INFOS, concat(...itemChunks)));
   }
   if (parts.connBitmapBytes && parts.connBitmapBytes.length > 0) {
     chunks.push(lenDelim(SYNC_REQ_CONN_BITMAP, parts.connBitmapBytes));

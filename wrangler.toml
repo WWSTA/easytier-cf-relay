@@ -16,7 +16,7 @@ SERVER_PEER_ID = "10000001"
 # 服务端在握手响应中宣告的网络名（与客户端网络名不同 => 外部网络中继模式）
 SERVER_NETWORK_NAME = "public_server"
 SERVER_HOSTNAME = "easytier-cf-relay"
-SERVER_VERSION_STR = "easytier-cf-relay/1.7.0"
+SERVER_VERSION_STR = "easytier-cf-relay/1.7.1"
 # 指定 Durable Object 地区配置（可选值：wnam 西部地区（北美）enam 东部地区（北美）sam 南美洲 weur 西欧 eeur 东欧 apac	亚太地区（已设置，默认未开启） oc 大洋洲 afr 非洲 me 中东）
 # LOCATION_HINT = "apac"
 # 纯 P2P 模式：1 = 在 feature_flag 中宣告 avoid_relay_data（OSPF 给本节点边赋大代价，
@@ -50,7 +50,12 @@ MAX_ROUTE_INFO_BYTES = "768"
 # 每分组路由条目总数上限（transit/幽灵条目总量闸门，兼作出站全量推送体积上界）
 MAX_ROUTES_PER_GROUP = "128"
 # PeerCenter 单上报者直连表条目上限，超出截断
-MAX_DIRECT_PEERS_REPORT = "64"
+MAX_DIRECT_PEERS_REPORT = "32"
+# PeerCenter 跨分组房间总条目上限（与单分组 4096 上限为两道独立闸门）
+PEER_CENTER_MAX_TOTAL = "4096"
+# 路由变更出站令牌桶（每连接突发字节 / 每秒回填字节）；0 = 关闭对应限制
+ROUTE_SYNC_BURST_BYTES = "262144"
+ROUTE_SYNC_RATE_BYTES_PER_SEC = "65536"
 # 全量重推最小间隔（毫秒）：会话重置 / GetGlobalPeerMap 全量响应共用，每连接
 FULL_RESYNC_COOLDOWN_MS = "1000"
 # 握手网络名长度上限（空名 / 超长名拒绝，close 4002）

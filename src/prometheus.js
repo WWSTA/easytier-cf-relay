@@ -53,6 +53,7 @@ export function statsToPrometheus(stats) {
   counter('easytier_route_flooded_total', c.routeFlooded);
   counter('easytier_route_oversized_total', c.routeOversized);
   counter('easytier_route_capped_total', c.routeCapped);
+  counter('easytier_route_sync_deferred_total', c.routeSyncDeferred);
   counter('easytier_outbound_dropped_total', c.outboundDropped);
   counter('easytier_peermap_cooled_total', c.peerMapCooled);
   counter('easytier_resync_cooled_total', c.resyncCooled);
@@ -70,6 +71,11 @@ export function statsToPrometheus(stats) {
   gauge('easytier_blacklist_degraded', s.blDegraded ? 1 : 0);
   // 额度 shed 激活态（v1.7 A5）：1 = 当日用量触顶，新连接被 429 拒绝（存量会话不受影响）
   gauge('easytier_shed_active', s.shed ? 1 : 0);
+  gauge('easytier_shed_edge_active', s.shedEdge ? 1 : 0);
+  counter('easytier_session_capped_total', c.sessionCapped);
+  counter('easytier_conn_version_evicted_total', c.connVersionEvicted);
+  counter('easytier_peermap_truncated_total', c.peerMapTruncated);
+  counter('easytier_blacklist_evicted_total', c.blacklistEvicted);
   // RPC 分片重组（v1.7 B9）：官方客户端大 RPC 自动切片，本端收齐重组
   counter('easytier_rpc_piece_merged_total', c.rpcPieceMerged);
   // 分片校验拒绝（v1.7 B9）：total_pieces 越界/缺首片 descriptor/字节预算超限/超限淘汰

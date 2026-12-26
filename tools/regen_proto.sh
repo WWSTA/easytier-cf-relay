@@ -63,8 +63,8 @@ cat > "$TMP_HEADER" <<EOF
 /**
  * 静态 Protobuf 模块（pbjs 生成，勿手改）——由 tools/regen_proto.sh 重新生成。
  *
- * proto 来源：EasyTier-official main@${SRC_COMMIT}（${SRC_COMMIT_DATE} 快照）；
- * schema 与 easytier-core v2.7.0 等价，口径详见 docs/技术文档.md §4.2。
+ * proto 来源：EasyTier-official 源仓库 commit ${SRC_COMMIT}（${SRC_COMMIT_DATE} 快照）；
+ * schema 版本仅由上述 commit 与输入摘要界定，不推定或绑定 easytier-core 发行版本。
  * 生成日期：${GEN_DATE}
  * 输入摘要：peer_rpc=${DIGEST_PEER_RPC} common=${DIGEST_COMMON} error=${DIGEST_ERROR}
  */

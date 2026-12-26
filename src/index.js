@@ -42,11 +42,14 @@
  * DO 命名：默认单一房间 "global"。可通过 ROOM_HEADER / ROOM_QUERY 自定义
  * 房间分片（例如按地域部署多个 Worker 路由不同房间），不同房间互不可见。
  */
-import { RelayRoom, resolveRoomId } from './room.js'; // v1.7 A3：解析逻辑收口 room.js（审计键房间段与 DO 命名同源）
+import { RelayRoom, resolveRoomId, resolveRoomIdEx, fetchWorkersDailyRequests, normalizeWsPath } from './room.js'; // 审计键房间段与 DO 命名同源
 import { ADMIN_HTML } from './admin_ui.js';
 import { FAVICON_PNG } from './assets.js';
-import { BL_SOCKET_KV_KEY, SHED_KV_KEY } from './audit.js';
-import { BL_NEG_CACHE_TTL_MS, SHED_EDGE_CACHE_MS, ROOM_HEADER_INTERNAL } from './constants.js';
+import { BL_SOCKET_KV_KEY, SHED_KV_KEY, SHED_EDGE_KV_KEY, SHED_CLEARED_KV_KEY } from './audit.js';
+import {
+  BL_NEG_CACHE_TTL_MS, SHED_EDGE_CACHE_MS, ROOM_HEADER_INTERNAL, GLOBAL_CONTROL_ROOM_ID,
+  SHED_ACTIVATE_RATIO, SHED_CHECK_MS, SHED_EDGE_KV_TTL_SEC, FREE_DAILY_REQUESTS,
+} from './constants.js';
 import { statsToPrometheus } from './prometheus.js';
 
 export { RelayRoom };
@@ -82,11 +85,27 @@ function bearerToken(request, url) {
 
 /** 规范化自定义路径：确保以 / 开头、无尾斜杠 */
 function normalizePath(p) {
-  if (!p) return '';
-  let v = String(p).trim();
-  if (!v.startsWith('/')) v = '/' + v;
-  if (v.length > 1 && v.endsWith('/')) v = v.slice(0, -1);
-  return v;
+  return normalizeWsPath(p);
+}
+
+function endpointConfigError(env, metricsPath, adminPath, healthPath) {
+  if (String(env.ROOM_QUERY || '').toLowerCase() === 'token') return 'ROOM_QUERY 不得使用敏感参数 token';
+  if (String(env.ROOM_HEADER || '').toLowerCase() === ROOM_HEADER_INTERNAL) return 'ROOM_HEADER 与内部房间头冲突';
+  const paths = [metricsPath, adminPath, healthPath].filter(Boolean);
+  if (new Set(paths).size !== paths.length) return 'HEALTH_PATH/METRICS_PATH/ADMIN_PATH 不得重复';
+  if (adminPath) {
+    for (const other of [metricsPath, healthPath]) {
+      if (other && (other.startsWith(adminPath + '/') || adminPath.startsWith(other + '/'))) {
+        return 'ADMIN_PATH 不得与健康/指标路径互相包含';
+      }
+    }
+  }
+  return '';
+}
+
+function websocketPathAllowed(env, pathname) {
+  const configured = str(env, 'WS_PATHS', '').split(',').map(normalizePath).filter(Boolean);
+  return configured.length === 0 || configured.includes(pathname);
 }
 
 /** WebSocket 升级的保留路径：健康检查、统计/管理端点（含未启用时的默认字面量） */
@@ -152,32 +171,109 @@ export function resetBlCacheForTest() {
  * Worker 请求额度，不受影响）。语义与黑名单缓存相反——读失败【维持上次值】
  * （shed 已激活时读失败继续拒绝，宁误 shed 不漏 shed；未激活时读失败放行，
  * DO 层兜底拒绝）。未绑定 AUDIT_KV 恒 false（边缘层不可用，DO 层兜底）。
+ * v1.7.1 生产实测修复：同时读 DO 权威键 `shed:active` 与边缘独立键
+ * `shed:edge`（自过期），任一为 true 即拒绝。
  */
-const shedCache = { at: 0, value: false, failedAt: 0 };
+const shedCache = { at: 0, value: false, failedAt: 0, inFlight: null };
+
+async function readShedKeys(env) {
+  const results = await Promise.allSettled([
+    env.AUDIT_KV.get(SHED_KV_KEY, 'json'),
+    env.AUDIT_KV.get(SHED_EDGE_KV_KEY, 'json'),
+    env.AUDIT_KV.get(SHED_CLEARED_KV_KEY, 'json'),
+  ]);
+  const active = results[0].status === 'fulfilled' ? results[0].value : null;
+  const edge = results[1].status === 'fulfilled' ? results[1].value : null;
+  const clearedAt = results[2].status === 'fulfilled' ? Number(results[2].value) || 0 : 0;
+  if (active === true || active?.active === true) return true;
+  // 兼容旧布尔 edge；新对象必须晚于最近清除，旧在途写回即使晚到也无效。
+  if (edge === true || (edge?.active === true && (Number(edge.observedAt) || 0) >= clearedAt)) return true;
+  if (results.every((r) => r.status === 'fulfilled')) return false;
+  throw results.find((r) => r.status === 'rejected').reason;
+}
 
 export async function lookupShedFlag(env, ttlMs) {
   if (!env.AUDIT_KV) return false;
-  if (ttlMs > 0) {
-    const now = Date.now();
-    if (now - shedCache.at < ttlMs) return shedCache.value;
-    // 负缓存：读失败维持上次值短窗内不重试（与黑名单「返回 null 放行」相反，
-    // shed 语义是「已激活就继续拒绝」）
-    if (shedCache.failedAt && now - shedCache.failedAt < SHED_EDGE_CACHE_MS) {
-      return shedCache.value;
-    }
+  if (ttlMs <= 0) return readShedKeys(env);
+  const now = Date.now();
+  if (now - shedCache.at < ttlMs) return shedCache.value;
+  if (shedCache.failedAt) {
+    const age = now - shedCache.failedAt;
+    if (shedCache.value && age < SHED_EDGE_CACHE_MS) return true;
+    // false 的失败缓存只用于合并 1s 故障风暴，不得再用 30s 旧值遮蔽新激活。
+    if (!shedCache.value && age < 1_000) return false;
+  }
+  if (shedCache.inFlight) return shedCache.inFlight;
+  shedCache.inFlight = (async () => {
     try {
-      const v = await env.AUDIT_KV.get(SHED_KV_KEY, 'json');
-      shedCache.at = now;
-      shedCache.value = v === true;
+      const value = await readShedKeys(env);
+      shedCache.at = Date.now();
+      shedCache.value = value;
       shedCache.failedAt = 0;
-      return shedCache.value;
+      return value;
     } catch (e) {
       shedCache.failedAt = Date.now();
       throw e;
+    } finally {
+      shedCache.inFlight = null;
     }
-  }
-  const v = await env.AUDIT_KV.get(SHED_KV_KEY, 'json');
-  return v === true;
+  })();
+  return shedCache.inFlight;
+}
+
+/**
+ * 边缘层独立额度检查（v1.7.1 修复）：不碰 DO 的孤立防线——DO 在写 shed:active
+ * 前已死亡（突刺在 15 分钟检查窗口内越过 10% 余量）时，原设计的 shed 检查跑在
+ * DO alarm 内、检查者与被保护对象同生共死，边缘 429 永不生效。
+ * v1.7.1 生产实测修复：本函数只查 **Workers 账号请求维度**（该墙 10 万/天，
+ * analytics 数字可直接作为用量）；**不再**使用 DO analytics 原始请求数——那是
+ * 消息 1:1 的原始调用（非计费 20:1 口径），会让边缘层误 429。DO 墙由 DO 内
+ * 服务端计费口径自计数在 90% 时触发。isolate 内 15 分钟节流（SHED_CHECK_MS）
+ * + ctx.waitUntil 异步执行，≥90% 只写 `shed:edge`（自过期键）——清除权仍归 DO
+ * （85% 滞回 + setShedFlag(false) 顺带删本键），两侧不打架。查询失败仅告警不抛；
+ * 边缘层不计 counters（看护 a/b 数据源一致性不受影响，与边缘黑名单同口径）。
+ */
+const edgeShedState = { lastCheck: 0, backoffUntil: 0 };
+
+export function maybeEdgeShedCheck(env, ctx) {
+  if (!env || !env.AUDIT_KV || !env.CF_ACCOUNT_ID || !env.CF_API_TOKEN) return;
+  const now = Date.now();
+  if (now < edgeShedState.backoffUntil) return;
+  if (now - edgeShedState.lastCheck < SHED_CHECK_MS) return;
+  edgeShedState.lastCheck = now;
+  if (!ctx || typeof ctx.waitUntil !== 'function') return;
+  ctx.waitUntil((async () => {
+    try {
+      const observedAt = Date.now();
+      const r = await fetchWorkersDailyRequests(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, observedAt);
+      if (!r || r.ok !== true) {
+        if (Number(r && r.status) === 429 || /\b429\b|rate.?limit|too many requests|throttl/i.test(String(r && r.error))) {
+          edgeShedState.backoffUntil = Date.now() + 5 * 60_000;
+        }
+        console.warn(`edge shed check failed: ${(r && r.error) || 'unknown'}`);
+        return;
+      }
+      edgeShedState.backoffUntil = 0;
+      if ((Number(r.requests) || 0) >= FREE_DAILY_REQUESTS * SHED_ACTIVATE_RATIO) {
+        await env.AUDIT_KV.put(
+          SHED_EDGE_KV_KEY,
+          JSON.stringify({ active: true, observedAt }),
+          { expirationTtl: SHED_EDGE_KV_TTL_SEC }
+        );
+        shedCache.at = 0; // 下次读取同时核对 cleared-at tombstone，旧在途写不会立即遮蔽清除
+        shedCache.failedAt = 0;
+        console.warn(`edge shed ACTIVATED: workersRequests=${r.requests}/${FREE_DAILY_REQUESTS} — new connections rejected`);
+      }
+    } catch (e) {
+      console.warn(`edge shed check failed: ${e && e.message}`);
+    }
+  })());
+}
+
+/** 仅供测试：复位边缘独立检查节流；生产代码勿用 */
+export function resetEdgeShedCheckForTest({ keepBackoff = false } = {}) {
+  edgeShedState.lastCheck = 0;
+  if (!keepBackoff) edgeShedState.backoffUntil = 0;
 }
 
 /** 仅供测试：复位 shed isolate 缓存；生产代码勿用 */
@@ -185,6 +281,7 @@ export function resetShedCacheForTest() {
   shedCache.at = 0;
   shedCache.value = false;
   shedCache.failedAt = 0;
+  shedCache.inFlight = null;
 }
 
 export default {
@@ -193,6 +290,10 @@ export default {
     const metricsPath = normalizePath(env.METRICS_PATH);
     const adminPath = normalizePath(env.ADMIN_PATH);
     const healthPath = normalizePath(env.HEALTH_PATH) || '/health';
+    const configError = endpointConfigError(env, metricsPath, adminPath, healthPath);
+    if (configError) {
+      return new Response(`Configuration error: ${configError}`, { status: 500 });
+    }
 
     // 健康检查（无状态；P0 整改：仅返回 {"ok":true}，零指纹）
     // v1.4.0：HEALTH_PATH 可自定义，配置后原 /health 返回 404（防指纹扫描）
@@ -219,38 +320,53 @@ export default {
         return new Response('Not found', { status: 404 });
       }
       const roomId = resolveRoomId(request, url, env);
-      const stub = env.RELAY_ROOM.get(env.RELAY_ROOM.idFromName(roomId));
-      if (url.searchParams.get('format') === 'prometheus') {
-        // v1.7 复核修复：内部转发统一注入房间头（分片部署下 DO 依此对齐审计房间）
-        const res = await stub.fetch(new Request('https://do/internal/stats', {
+      if (!roomId) return new Response('Invalid room', { status: 403 });
+      // v1.7.1 生产实测修复：DO 不可达（请求额度耗尽被平台拒绝等）时任何
+      // 异常都不得冒泡为 Cloudflare 默认 HTML 错误页（抓取它的监控会挂）——
+      // 统一 503 文本，探针可据此识别真实信号（/health 无状态恒绿不覆盖故障）。
+      try {
+        const stub = env.RELAY_ROOM.get(env.RELAY_ROOM.idFromName(roomId));
+        if (url.searchParams.get('format') === 'prometheus') {
+          // v1.7 复核修复：内部转发统一注入房间头（分片部署下 DO 依此对齐审计房间）
+          const res = await stub.fetch(new Request('https://do/internal/stats', {
+            method: 'GET', headers: { [ROOM_HEADER_INTERNAL]: roomId },
+          }));
+          const stats = await res.json();
+          return new Response(statsToPrometheus(stats), {
+            headers: {
+              'content-type': 'text/plain; version=0.0.4; charset=utf-8',
+              'cache-control': 'no-store',
+            },
+          });
+        }
+        // /metrics 在 handleAdmin 作用域之外（doInternal 不可见）；统计 JSON
+        // 本身无缓存指令，但管理 API 统一 no-store：这里直接补头
+        const statsRes = await stub.fetch(new Request('https://do/internal/stats', {
           method: 'GET', headers: { [ROOM_HEADER_INTERNAL]: roomId },
         }));
-        const stats = await res.json();
-        return new Response(statsToPrometheus(stats), {
-          headers: {
-            'content-type': 'text/plain; version=0.0.4; charset=utf-8',
-            'cache-control': 'no-store',
-          },
+        const h2 = new Headers(statsRes.headers);
+        h2.set('cache-control', 'no-store');
+        return new Response(statsRes.body, { status: statsRes.status, headers: h2 });
+      } catch (e) {
+        console.warn(`do unreachable on metrics (503): ${e && e.message}`);
+        return new Response('# easytier metrics unavailable (DO unreachable)\n', {
+          status: 503,
+          headers: { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' },
         });
       }
-      // /metrics 在 handleAdmin 作用域之外（doInternal 不可见）；统计 JSON
-      // 本身无缓存指令，但管理 API 统一 no-store：这里直接补头
-      const statsRes = await stub.fetch(new Request('https://do/internal/stats', {
-        method: 'GET', headers: { [ROOM_HEADER_INTERNAL]: roomId },
-      }));
-      const h2 = new Headers(statsRes.headers);
-      h2.set('cache-control', 'no-store');
-      return new Response(statsRes.body, { status: statsRes.status, headers: h2 });
     }
 
     // 管理端：页面壳公开（无数据），API 一律 token 鉴权
     if (adminPath && (url.pathname === adminPath || url.pathname.startsWith(adminPath + '/'))) {
-      return handleAdmin(request, url, env, adminPath);
+      return handleAdmin(request, url, env, adminPath, ctx);
     }
 
     // WebSocket 升级（EasyTier 客户端）
-    if (request.headers.get('Upgrade') === 'websocket'
+    if ((request.headers.get('Upgrade') || '').toLowerCase() === 'websocket'
         && !isReservedPath(url.pathname, metricsPath, adminPath, healthPath)) {
+      if (!websocketPathAllowed(env, url.pathname)) return new Response('Not found', { status: 404 });
+      const roomId = resolveRoomId(request, url, env);
+      if (!roomId) return new Response('Invalid room', { status: 403 });
       // 边缘层 socket（IP）黑名单拦截（v1.3.0）：被拉黑客户端的重连风暴
       // 只消耗 Worker 请求额度，不再消耗 DO 请求与时长计费。
       // v1.4.0：黑名单 KV 读取加 isolate 缓存（IP_BLOCK_CACHE_MS，默认 30s），
@@ -281,8 +397,6 @@ export default {
           }
         }
       }
-      const roomId = resolveRoomId(request, url, env);
-      const stub = env.RELAY_ROOM.get(env.RELAY_ROOM.idFromName(roomId));
       // v1.7 A5：额度 shed——当日用量触顶（Error 1027 之前）时在边缘拒绝
       // 【新】连接（429 + Retry-After，与 per-IP 429 同形态零指纹）；已建立的
       // Hibernation 会话不吃 Worker 请求额度，存量 mesh 跑到当日 UTC 复位。
@@ -300,9 +414,25 @@ export default {
           console.warn(`edge shed kv read failed (keep-last-value): ${e && e.message}`);
         }
       }
+      // v1.7.1 生产实测修复：不碰 DO 的边缘独立 shed 检查（isolate 内节流，
+      // 异步执行不阻塞升级；触发条件与写键语义见 maybeEdgeShedCheck）
+      maybeEdgeShedCheck(env, ctx);
       // 升级请求必须原样转发（构造副本会破坏升级流，workerd 不支持）；
       // 「Upgrade 头 + /internal/*」的鉴权绕过由 DO 层守卫统一拦截（room.js fetch）。
-      return stub.fetch(request);
+      // v1.7.1 生产实测修复：DO 不可达（请求额度耗尽被平台拒绝等）时平台异常
+      // 会冒泡为 Worker 未捕获异常 → Cloudflare 默认 HTML 错误页；改为与 shed
+      // 429 同形态零指纹响应。注意必须 `return await`——裸 return 的 promise
+      // rejection 发生在 try 块之外，catch 不会触发。
+      try {
+        const stub = env.RELAY_ROOM.get(env.RELAY_ROOM.idFromName(roomId));
+        return await stub.fetch(request);
+      } catch (e) {
+        console.warn(`do unreachable on upgrade (429 keep-shape): ${e && e.message}`);
+        return new Response('Too many requests', {
+          status: 429,
+          headers: { 'retry-after': '300' },
+        });
+      }
     }
 
     // 其余未知路径（v1.4.1）：tar pit——不返回 404、不泄露服务器行为指纹。
@@ -323,7 +453,7 @@ export default {
   },
 };
 
-async function handleAdmin(request, url, env, adminPath) {
+async function handleAdmin(request, url, env, adminPath, ctx) {
   const sub = url.pathname.slice(adminPath.length) || '/';
 
   // 页面壳（无数据，无需鉴权）。防嵌套双头：
@@ -347,9 +477,33 @@ async function handleAdmin(request, url, env, adminPath) {
   if (!token || !safeEqual(bearerToken(request, url), token)) {
     return new Response('Not found', { status: 404 });
   }
+  // 已鉴权的管理 API 才触发边缘独立检查（isolate 内 15 分钟节流）；公开页面壳
+  // 不消耗出站查询，匿名请求也不能驱动额度检查。
+  maybeEdgeShedCheck(env, ctx);
 
-  const roomId = resolveRoomId(request, url, env);
-  const stub = env.RELAY_ROOM.get(env.RELAY_ROOM.idFromName(roomId));
+  const multiRoom = !!(str(env, 'ROOM_HEADER', '') || str(env, 'ROOM_QUERY', ''));
+  // v1.7.1 修复：/api/quota 也路由到控制实例——DO 维度改为本部署自计数汇总后，
+  // 只有控制端能提供“各房间合计 + 自身”的部署级口径（单房间不受影响）。
+  const useControl = multiRoom && (sub === '/api/blacklist' || sub === '/api/blacklist/add'
+    || sub === '/api/blacklist/delete' || sub === '/api/shed/clear' || sub === '/api/quota');
+  const resolved = useControl
+    ? { room: GLOBAL_CONTROL_ROOM_ID, reason: '' }
+    : resolveRoomIdEx(request, url, env);
+  const roomId = resolved.room;
+  if (!roomId && multiRoom && resolved.reason === 'absent') {
+    return Response.json({
+      ok: false,
+      error: 'room_required',
+      hint: '请在请求中携带已登记的房间参数，或将 ROOM_ID 加入 ROOM_ALLOWLIST',
+    }, { status: 400 });
+  }
+  if (!roomId) return Response.json({ ok: false, error: 'invalid_room' }, { status: 403 });
+  let stub;
+  try {
+    stub = env.RELAY_ROOM.get(env.RELAY_ROOM.idFromName(roomId));
+  } catch (e) {
+    return Response.json({ ok: false, error: 'do_unavailable' }, { status: 503 });
+  }
   // 管理 API 响应统一 no-store：状态/记录含拓扑与 IP
   // 明细，不应进入任何缓存（页面壳此前已有 no-store，API 缺失）。
   // v1.7 复核修复：内部请求统一注入房间头——index 已按外部请求选中房间 DO，
@@ -365,6 +519,17 @@ async function handleAdmin(request, url, env, adminPath) {
       const rh = new Headers(r.headers);
       rh.set('cache-control', 'no-store');
       return new Response(r.body, { status: r.status, statusText: r.statusText, headers: rh });
+    }).catch((e) => {
+      // v1.7.1 生产实测修复：DO 不可达（请求额度耗尽/平台拒绝）时全部管理
+      // API 统一 JSON 503（12 个调用点一次覆盖）——此前未捕获异常冒泡成
+      // Cloudflare 默认 HTML 错误页，管理页解析出 `Unexpected token '<'`，
+      // 连手动清除 shed 的逃生门也最先断。鉴权 401/404 等正常响应仍透传。
+      console.warn(`do unreachable on admin api (503 json): ${e && e.message}`);
+      return Response.json({
+        ok: false,
+        error: 'do_unavailable',
+        hint: 'DO 请求额度耗尽或暂时不可用，UTC 0 点复位自动恢复',
+      }, { status: 503, headers: { 'cache-control': 'no-store' } });
     });
   };
   // 管理员来源 IP（DO 内部端点用于审计登录/操作/查看）
@@ -445,9 +610,23 @@ async function handleAdmin(request, url, env, adminPath) {
   }
   // 额度 shed 手动清除（v1.7 A5）：管理页额度卡横幅按钮 → DO 清 KV 标记 + 复位自计数
   if (sub === '/api/shed/clear' && request.method === 'POST') {
-    return doInternal(new Request('https://do/internal/shed/clear', {
-      method: 'POST', headers: adminHeaders,
+    let targetRoom = '';
+    if (useControl) {
+      // 多房间：清除权在控制实例，但横幅/闸门读的是管理页所在房间的内存镜像——
+      // 把该房间带给控制端优先推送，保证“清除后横幅消失、闸门打开”确定性生效。
+      targetRoom = resolveRoomId(request, url, env) || '';
+    }
+    const response = await doInternal(new Request('https://do/internal/shed/clear', {
+      method: 'POST',
+      headers: { ...adminHeaders, ...(targetRoom ? { 'x-shed-target-room': targetRoom } : {}) },
     }));
+    if (response.ok) {
+      // 本 isolate 立即丢弃旧 shed 缓存；其它 isolate 最长一个缓存 TTL（默认 30s）后跟随 KV。
+      shedCache.at = 0;
+      shedCache.value = false;
+      shedCache.failedAt = 0;
+    }
+    return response;
   }
 
   const postRoutes = {

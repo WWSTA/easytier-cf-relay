@@ -365,7 +365,7 @@ export const ADMIN_HTML = `<!doctype html>
         </div>
       </div>
     </div>
-    <div class="foot">设置即时生效并保存在本浏览器（localStorage），不会写入服务端。</div>
+    <div class="foot">设置即时生效；可保存时跨刷新保留，不会写入服务端。隐私/受限模式下当前会话可用，刷新后需重输管理令牌。</div>
   </div>
 </div>
 
@@ -397,7 +397,7 @@ export const ADMIN_HTML = `<!doctype html>
     <div class="help-sec"><b>幽灵条目</b>节点断开后残留的路由表项。服务端用握手超时 / 空闲超时 / 主动探活 + 路由老化 / 空分组自动删除六重防线自动清理，无需手工处理。</div>
     <div class="help-sec"><b>摘要（digest）与密钥校验</b>网络密钥的 SipHash-1-3 摘要用于分组隔离；配置 NETWORK_SECRETS 后服务端校验摘要，错密钥接入被拒（4003）。</div>
     <div class="help-sec"><b>direct / transit</b>direct 是节点自报的路由（可信）；transit 是其他节点转述的（仅参考，不覆盖 direct）。来源标记见路由信息页。</div>
-    <div class="help-sec"><b>额度口径</b>「额度观测」优先显示 Cloudflare 账号级真实请求数（GraphQL Analytics API，需配置只读 Token）；未配置时回退自观测估算（入站消息÷20 + 连接 + alarm 折算），仅作参考。</div>
+    <div class="help-sec"><b>额度口径</b>「额度观测」优先显示 Cloudflare 账号级真实请求数（GraphQL Analytics API，需配置只读 Token）；未配置时回退服务端 selfEstimate / selfCount 的当日 DO 侧估算，不含 Worker 入口请求，仅作参考。</div>
     <div class="help-sec"><b>数据保留与打码</b>AUDIT_RETENTION_DAYS 控制记录留存天数；AUDIT_IP_MASK 开启后记录中 IP 打码展示（黑名单不受影响）。</div>
     <h4>相关链接</h4>
     <div class="help-sec"><b><a href="https://wwsta.github.io/easytier-cf-relay-web/" target="_blank" rel="noopener">介绍站点</a></b>项目主页 / wrangler.toml 配置生成器 / 文档网页版</div>
@@ -458,18 +458,42 @@ function dur(ms){ if (ms == null) return '-'; var s = Math.floor(ms / 1000); if 
 function toast(msg, isErr){ var t = $('toast'); t.textContent = msg; t.className = isErr ? 'err' : ''; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(function(){ t.style.display = 'none'; }, 3500); }
 function lsGet(k, d){ try { return localStorage.getItem(k) || d; } catch (e) { return d; } }
 function lsSet(k, v){ try { localStorage.setItem(k, v); } catch (e) { /* 隐私模式忽略 */ } }
+// 管理 token：保存成功后以内存值为权威。受限/隐私模式下 localStorage 可能全抛，
+// 当前会话仍须可用；写入失败不得让旧值复活或中断保存流程。
+var memToken = '';
+var memTokenAuthoritative = false;
+function readToken() {
+  if (memTokenAuthoritative) return memToken;
+  try { return localStorage.getItem('et_admin_token') || memToken || ''; } catch (e) { return memToken || ''; }
+}
 // 卡片收起状态读取（与收起点击处的 lsSet 写入成对：renderOverview 每 30s 重建时必须恢复）
 function cardCls(n){ return lsGet('et_admin_card_' + n) === '1' ? ' collapsed' : ''; }
 function fmtHM(t){ var d = new Date(t); return (d.getHours() < 10 ? '0' : '') + d.getHours() + ':' + (d.getMinutes() < 10 ? '0' : '') + d.getMinutes(); }
 
+var DO_DOWN_MSG = '管理接口暂不可用：DO 请求额度可能已耗尽（UTC 0 点自动复位），详见部署手册 FAQ';
 function api(path, opts) {
   opts = opts || {};
   var headers = opts.headers || {};
-  headers['Authorization'] = 'Bearer ' + (localStorage.getItem('et_admin_token') || '');
+  headers['Authorization'] = 'Bearer ' + readToken();
   return fetch(BASE + path, { method: opts.method || 'GET', headers: headers, body: opts.body })
     .then(function (r) {
       if (r.status === 404) throw new Error('鉴权失败（令牌错误或端点未启用）');
-      return r.json();
+      var ct = (r.headers.get('content-type') || '');
+      // v1.7.1 生产实测修复：非 JSON 响应（Cloudflare 默认 HTML 错误页等）
+      // 统一友好降级文案——此前直接 r.json() 把解析错误原样抛给调用方
+      if (ct.indexOf('application/json') < 0) throw new Error(DO_DOWN_MSG);
+      return r.json().then(function (j) {
+        // Worker 兜底层返回的 do_unavailable 503 按降级处理：避免把它当正常
+        // 数据交给 render 出怪状态（本文件所有调用方都受益）
+        if (r.status === 503 || (j && j.ok === false && j.error === 'do_unavailable')) {
+          throw new Error(DO_DOWN_MSG);
+        }
+        return j;
+      }).catch(function (e) {
+        // JSON 解析失败（含 content-type 标错）同样统一降级文案
+        if (e && e.message === DO_DOWN_MSG) throw e;
+        throw new Error(DO_DOWN_MSG);
+      });
     });
 }
 function post(path, body) {
@@ -564,7 +588,16 @@ function loadTab(keepSel) {
     $('status').textContent = '更新于 ' + new Date().toLocaleTimeString();
   }).catch(function (e) {
     $('status').textContent = e.message;
-    $('content').innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    if (e && e.message === DO_DOWN_MSG) {
+      // v1.7.1 生产实测修复：DO 不可达时整页降级块（此前显示的是
+      // Cloudflare 默认 HTML 错误页的 JSON 解析错误原文）
+      $('content').innerHTML = '<div class="empty"><b>管理接口暂不可用</b><br>' + esc(e.message) +
+        '<br>已建立的 Hibernation 会话不依赖管理接口继续运行；/metrics 返回 503 即 DO 不可达' +
+        '（可作外部监控探针）；DO 恢复后本页自动可用。' +
+        '<br><a href="javascript:void(0)" onclick="loadTab()">重试</a></div>';
+    } else {
+      $('content').innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    }
     renderChips(null);
   });
 }
@@ -572,6 +605,8 @@ function refreshSideCounters() {
   api('/api/state?tab=overview').then(function (o) {
     OVERVIEW = o;
     applySideCounters();
+    // v1.7.1：shed 状态随 30s 侧栏刷新即时同步横幅（元素不在总览页时为空操作）
+    updateShedBanner();
   }).catch(function () { /* 静默 */ });
 }
 function applySideCounters() {
@@ -861,7 +896,7 @@ function renderTable(s) {
       if (!rowAdmin) h += '<td>' + actionBtn('删除', 'del-record', { id: it.id }) + '</td>';
     } else if (TAB === 'blacklist') {
       h += '<td><code>' + esc(it.value) + '</code></td><td>' + new Date(it.ts).toLocaleString() + '</td><td>' + esc(it.reason || '-') + '</td><td>' +
-        esc([it.groupKey, it.networkName, it.socketId != null ? 'socket #' + it.socketId : null].filter(Boolean).join(' · ') || '-') +
+        esc([it.sourceGroup || it.groupKey, it.networkName, it.socketId != null ? 'socket #' + it.socketId : null].filter(Boolean).join(' · ') || '-') +
         '</td><td>' + actionBtn('移除', 'bl-remove-one', { id: it.id }) + '</td>';
     }
     h += '</tr>';
@@ -916,7 +951,7 @@ function renderRecCfg(s) {
   });
   h += '</div></div>';
   h += '<div class="card" style="max-width:860px;margin-top:14px"><h3 class="card-h" style="cursor:default"><span>管理端审计（硬设置）</span></h3><div class="card-b setgrid">';
-  h += '<div class="row"><span class="name">管理端审计</span><label><input type="checkbox" checked disabled> ' + (s.adminAudit ? '开' : '关') + '</label><input type="number" value="' + esc(s.adminAuditLimit) + '" disabled><span class="hint">记录管理员登录（IP/时间，10 分钟去重）与操作；不可关闭、admin 记录不可删除；v1.3.0 起不再记录查看事件</span></div>';
+  h += '<div class="row"><span class="name">管理端审计</span><label><input type="checkbox"' + (s.adminAudit ? ' checked' : '') + ' disabled> ' + (s.adminAudit ? '开' : '关') + '</label><input type="number" value="' + esc(s.adminAuditLimit) + '" disabled><span class="hint">记录管理员登录（IP/时间，10 分钟去重）与操作；不可关闭、admin 记录不可删除；v1.3.0 起不再记录查看事件</span></div>';
   h += '<div class="row"><span class="name">KV 存储</span><span class="hint">' + (s.kvEnabled ? '已启用' : '未启用（仅 DO 存储）') + ' · 刷写间隔 ' + (s.flushMs ? dur(s.flushMs) : '-') + '（RECORD_FLUSH_MS）· 黑名单上限 ' + esc(s.blacklistLimit) + ' 条/类（硬设置）</span></div>';
   h += '</div></div>';
   $('content').innerHTML = h;
@@ -974,12 +1009,13 @@ function renderOverview(s) {
     h += '</div>';
   }
   h += '<div class="masonry" id="masonry">';
-  // 额度观测（v1.5 A4 自观测估算；v1.6 A6 真实额度优先——配置凭证后异步替换本卡显示）
+  // 无凭证估算只消费服务端当日 DO 自计数；前端不复制请求折算公式。
   if (ov.quota !== false) {
-    var alarmDaily = s.uptimeSec > 0 ? Math.round((c.alarmCount || 0) / s.uptimeSec * 86400) : (c.alarmCount || 0);
-    var est = Math.round((c.msgsIn || 0) / 20) + (c.connsTotal || 0) + alarmDaily;
+    var hasSelfEstimate = typeof s.selfEstimate === 'number' && Number.isFinite(s.selfEstimate);
+    var est = hasSelfEstimate ? s.selfEstimate : null;
+    var selfCount = s.selfCount && typeof s.selfCount === 'object' ? s.selfCount : null;
     var quota = 100000;
-    var pct = Math.min(100, Math.round(est / quota * 1000) / 10);
+    var pct = hasSelfEstimate ? Math.max(0, Math.min(100, Math.round(est / quota * 1000) / 10)) : 0;
     var pctColor = pct >= 80 ? 'var(--bad)' : pct >= 50 ? 'var(--warn)' : 'var(--ok)';
     h += '<div class="card' + cardCls('quota') + '" id="card-quota">';
     h += '<h3 class="card-h" data-card="quota"><span>额度观测（quota）</span>' + CHEV + '</h3>';
@@ -987,14 +1023,22 @@ function renderOverview(s) {
     h += '<div id="quota-shed"></div>';
     h += '<div id="quota-real">' + (QUOTA_UNCONF ? unconfHintHtml('quota') : '') + '</div>';
     h += '<div id="quota-est">';
-    h += kv('今日计费请求（估算）', '≈ ' + est.toLocaleString() + ' / ' + quota.toLocaleString());
+    h += kv('今日 DO 请求（服务端估算）', hasSelfEstimate
+      ? '≈ ' + est.toLocaleString() + ' / ' + quota.toLocaleString()
+      : '待服务端 selfEstimate 提供');
     h += '<div class="bar"><i style="width:' + pct + '%;background:' + pctColor + '"></i></div>';
-    h += kv('占比', pct + '%', pct >= 80 ? 'bad' : null);
+    h += kv('DO 侧占比', hasSelfEstimate ? pct + '%' : '-', hasSelfEstimate && pct >= 80 ? 'bad' : null);
+    if (selfCount) {
+      h += kv('当日 DO 自计数' + (selfCount.date ? '（' + selfCount.date + ' UTC）' : ''),
+        '消息 ' + (selfCount.msgs == null ? '-' : selfCount.msgs) +
+        ' · 计费消息 ' + (selfCount.billableMsgs == null ? '-' : selfCount.billableMsgs) +
+        ' · 连接 ' + (selfCount.conns == null ? '-' : selfCount.conns) +
+        ' · alarm ' + (selfCount.alarms == null ? '-' : selfCount.alarms) +
+        ' · HTTP ' + (selfCount.http == null ? '-' : selfCount.http), null,
+        'selfCount 原始当日计数（计费消息已排除协议 ping/pong）；请求估算值以服务端 selfEstimate 为准，浏览器不重复折算');
+    }
     h += '</div>';
-    h += '<div id="quota-cal">' + kv('口径', '自观测：入站消息÷20 + 连接建立 + alarm 折算日均', null,
-      '自观测口径（降级显示）。配置 CF_ACCOUNT_ID + CF_API_TOKEN（wrangler secret put，' +
-      '最小权限 Account Analytics: Read）后自动切换为真实额度（GraphQL Analytics API）。' +
-      '自观测不含 Worker 入口请求、随 DO 重启归零，会低估') + '</div>';
+    h += '<div id="quota-cal">' + selfQuotaCalHtml() + '</div>';
     h += '</div></div>';
   }
   // 服务端
@@ -1072,6 +1116,10 @@ function renderOverview(s) {
       'DO 层（升级/握手）黑名单拒绝次数。v1.3.0 起拒绝不再逐条写记录（防重连风暴刷爆记录列表），' +
       '改由此计数观测；边缘层（Worker 入口 KV 直读）拒绝的连接不经过 DO，不在此计数。' +
       '计数随 DO 重启归零');
+    if (c.blacklistEvicted != null) {
+      h += kv('黑名单容量淘汰', c.blacklistEvicted, c.blacklistEvicted > 0 ? 'warn' : 'good',
+        '黑名单容量控制淘汰旧条目的累计次数（DO 侧计数）；字段缺失时不显示');
+    }
     h += kv('IP 限流', c.ipLimited || 0, (c.ipLimited || 0) > 0 ? 'bad' : 'good',
       '单 IP 并发连接超限拒绝次数（MAX_CONNS_PER_IP，v1.4.1 事前限流，DO 升级层口径）。' +
       '计数随 DO 重启归零');
@@ -1089,12 +1137,26 @@ function renderOverview(s) {
       ((c.routeOversized || 0) + (c.routeCapped || 0)) > 0 ? 'bad' : 'good',
       '单条条目超字节上限（MAX_ROUTE_INFO_BYTES）丢弃 + 分组条目总数超限（MAX_ROUTES_PER_GROUP）拒绝的合计次数。' +
       '计数随 DO 重启归零');
+    h += kv('路由广播延期', c.routeSyncDeferred || 0, (c.routeSyncDeferred || 0) > 0 ? 'warn' : 'good',
+      '路由变更字节预算不足而推迟广播的帧数；路由状态已保存，由后续合并窗口或既有 alarm 推送收敛。');
     h += kv('出站超限丢弃', c.outboundDropped || 0, (c.outboundDropped || 0) > 0 ? 'bad' : 'good',
       '出站单帧超过消息大小上限（MAX_MESSAGE_BYTES）丢弃次数——出站受分组条目上限约束，' +
       '触发即说明路由状态被异常注入。计数随 DO 重启归零');
     h += kv('互联响应冷却', c.peerMapCooled || 0, (c.peerMapCooled || 0) > 0 ? 'warn' : 'good',
       'GetGlobalPeerMap 全量响应被每连接 1s 冷却拦截的次数（防小请求大响应放大）。' +
       '正常客户端仅在启动与表变化后请求全量，不受影响。计数随 DO 重启归零');
+    if (c.peerMapTruncated != null) {
+      h += kv('互联响应截断', c.peerMapTruncated, c.peerMapTruncated > 0 ? 'warn' : 'good',
+        'GetGlobalPeerMap 响应因服务端上限被截断的次数（DO 侧计数）');
+    }
+    if (c.sessionCapped != null) {
+      h += kv('路由会话容量淘汰', c.sessionCapped, c.sessionCapped > 0 ? 'warn' : 'good',
+        '单分组路由同步会话达到容量后淘汰最旧会话的次数（DO 侧计数）');
+    }
+    if (c.connVersionEvicted != null) {
+      h += kv('连接版本清理', c.connVersionEvicted, null,
+        '过期或超容量的历史连接版本被清理的累计条目数（含正常 TTL 清理，非零不代表故障）');
+    }
     h += kv('重推冷却', c.resyncCooled || 0, (c.resyncCooled || 0) > 0 ? 'warn' : 'good',
       '会话重置（强制全量路由重推）被每连接 1s 冷却拦截的次数（防伪造 RpcResp 反复触发全量重推）。' +
       '计数随 DO 重启归零');
@@ -1125,16 +1187,24 @@ function renderOverview(s) {
       '当日用量触顶前的优雅降级（v1.7 A5）：激活时【新】连接被 429 拒绝' +
       '（已建立的 Hibernation 会话不受影响，存量 mesh 跑到 UTC 复位）；' +
       '用量回落自动恢复，额度卡可手动清除。平台 Error 1027 全瘫的前置防线');
+    if (s.shedEdge !== undefined) {
+      h += kv('边缘额度降级（shedEdge）', s.shedEdge == null ? '-' : (s.shedEdge ? '激活' : '正常'),
+        s.shedEdge ? 'bad' : 'good', 'Worker 边缘侧持久化 shed 状态；与 DO 侧 s.shed 分开显示');
+    }
+    if (s.shedSource !== undefined) {
+      h += kv('shed 来源', s.shedSource == null || s.shedSource === '' ? '-' : s.shedSource, null,
+        '服务端报告的本轮 shed 判定来源；原始值直接展示，不在浏览器推测');
+    }
     h += kv('分片重组完成', c.rpcPieceMerged || 0, 'good',
       '官方客户端对编码后 >1260 字节的大 RPC（如大路由表的 SyncRouteInfo）自动切片，' +
       '本端按官方 PacketMerger 语义收齐重组（v1.7 B9）。' +
       '此前无重组逻辑时这类 RPC 逐片解码全部失败（握手成功但看不到对方的一类成因）。' +
       '计数随 DO 重启归零');
     h += kv('分片校验拒绝', c.rpcPieceDropped || 0, (c.rpcPieceDropped || 0) > 0 ? 'bad' : 'good',
-      '畸形分片流被拒次数：total_pieces 越限（>32768 或 0）/ 片索引越界 / 首片缺 descriptor / ' +
+      '畸形分片流被拒次数：total_pieces 越限（>1024 或 0）/ 片索引越界 / 首片缺 descriptor / ' +
       '事务字节超预算（128 KiB）/ 重组事务超限淘汰。非零说明有异常客户端或畸形分片流。' +
       '计数随 DO 重启归零');
-    h += kv('自动临时拉黑', c.autoBlacklisted || 0, (c.autoBlacklisted || 0) > 0 ? 'warn' : 'good',
+    h += kv('自动拉黑', c.autoBlacklisted || 0, (c.autoBlacklisted || 0) > 0 ? 'warn' : 'good',
       '限流违规自动拉黑次数（v1.7 C4）：单 IP 10 分钟滑动窗内 ≥5 次 4008 速率限流断开，' +
       '自动对肇事 IP 加黑名单（reason 前缀 auto rate-limit，黑名单页可一键解除；' +
       '解除后清观察窗重新计数）。防限流-重连循环烧额度（2026-11 事故指纹）');
@@ -1221,51 +1291,96 @@ function quotaBarHtml(pct) {
   var pctColor = pct >= 80 ? 'var(--bad)' : pct >= 50 ? 'var(--warn)' : 'var(--ok)';
   return '<div class="bar"><i style="width:' + pct + '%;background:' + pctColor + '"></i></div>';
 }
+function selfQuotaCalHtml() {
+  return kv('口径', '仅 DO 侧当日计费口径估算（服务端 selfEstimate / selfCount）', null,
+    '入站消息÷20 + 连接 + alarm + 非升级 HTTP；不含 Worker 入口请求，也不等于 Cloudflare Dashboard 的 DO 原始请求数。' +
+    '估算值与 UTC 日重置由服务端负责，浏览器不复制折算公式。' +
+    '配置 CF_ACCOUNT_ID + CF_API_TOKEN（最小权限 Account Analytics: Read）后优先显示 Workers 真实额度');
+}
 /**
  * 异步拉取账号级真实额度并替换额度卡显示。
- * 三态：cloudflare（真实优先，隐藏估算块）/ unavailable（保留估算 + 失败原因）/
- * unconfigured（记住状态、跳过后续轮询，总览自动刷新不再打本接口；
- * 页面刷新或手动「重新检测」时重试）。CF_API_TOKEN 只在服务端使用，
- * 该接口返回聚合计数，浏览器侧无凭证。
+ * cloudflare：双维真实数据；partial：至少一维 degraded，显示可用维度并保留 DO 估算；
+ * unavailable：保留 DO 估算与失败原因；unconfigured：记住状态并跳过后续轮询。
+ * CF_API_TOKEN 只在服务端使用，该接口返回聚合计数，浏览器侧无凭证。
  */
 function refreshQuotaCard(force) {
   if (QUOTA_UNCONF && !force) return; // 已记住未配置：跳过轮询
   api('/api/quota').then(function (q) {
     var el = $('quota-real');
     if (!el || !q || q.ok !== true) return;
+    var estEl = $('quota-est');
+    var calEl = $('quota-cal');
     if (q.source === 'unconfigured') {
       QUOTA_UNCONF = true; // 记住，后续自动刷新跳过
       el.innerHTML = unconfHintHtml('quota');
+      if (estEl) estEl.style.display = '';
+      if (calEl) calEl.innerHTML = selfQuotaCalHtml();
       layoutMasonry(); // 异步替换后卡片高度变化，瀑布流需重排（否则同列下方卡片遮挡）
       return;
     }
-    if (q.source === 'cloudflare') {
-      var quota = q.dailyQuota || 100000;
-      var used = q.requests || 0;
-      var pct = Math.min(100, Math.round(used / quota * 1000) / 10);
+    var wErr = q.workerError ? String(q.workerError).slice(0, 120) : '';
+    var dErr = q.doError ? String(q.doError).slice(0, 120) : '';
+    if (q.source === 'cloudflare' || q.source === 'partial') {
+      var quota = q.dailyQuota > 0 ? q.dailyQuota : 100000;
+      var wOk = typeof q.workersOk === 'boolean' ? q.workersOk : (typeof q.requests === 'number' && !wErr);
+      var dOk = typeof q.doOk === 'boolean' ? q.doOk : (typeof q.doRequests === 'number' && !dErr);
+      if (wOk && typeof q.requests !== 'number') { wOk = false; if (!wErr) wErr = '响应缺少 requests'; }
+      if (dOk && typeof q.doRequests !== 'number') { dOk = false; if (!dErr) dErr = '响应缺少 doRequests'; }
+      var hasUsage = typeof q.usage === 'number' && Number.isFinite(q.usage);
+      var usage = hasUsage ? q.usage : null;
+      var degraded = q.source === 'partial' || q.degraded === true || !!wErr || !!dErr || !wOk || !dOk || !hasUsage;
+      var pct = hasUsage ? Math.max(0, Math.min(100, Math.round(usage / quota * 1000) / 10)) : 0;
       var nowMs = Date.now();
       var reset = new Date();
       reset.setUTCHours(24, 0, 0, 0); // 下一个 UTC 0 点（免费计划额度重置时刻）
       var leftM = Math.max(0, Math.round((reset.getTime() - nowMs) / 60000));
       var age = typeof q.fetchedAt === 'number' ? Math.max(0, Math.round((nowMs - q.fetchedAt) / 60000)) : null;
-      var html = kv('今日真实请求（Cloudflare 账号级）', used.toLocaleString() + ' / ' + quota.toLocaleString(), pct >= 80 ? 'bad' : null,
-        '数据源：GraphQL Analytics API workersInvocationsAdaptive（脚本 ' + esc(q.scriptName || '-') + '）。' +
-        '计费口径以 Cloudflare 控制台为准（WebSocket 消息按 20:1 折算）。' +
-        '子请求 ' + (q.subrequests || 0).toLocaleString() + ' 次 / 错误 ' + (q.errors || 0).toLocaleString() + ' 次');
+      var workerTxt = wOk ? q.requests.toLocaleString() + ' / ' + quota.toLocaleString()
+        : '不可用' + (wErr ? '（' + wErr + '）' : '');
+      var doTxt = dOk ? q.doRequests.toLocaleString() + ' / ' + quota.toLocaleString()
+        : '不可用' + (dErr ? '（' + dErr + '）' : '');
+      var html = '';
+      if (degraded) {
+        html += kv('数据状态', '部分降级（degraded）', 'warn',
+          '至少一个维度不可用或响应不完整；usage 与占比直接采用服务端返回值，下方保留仅含 DO 侧的当日估算。' +
+          (wErr ? ' Workers：' + wErr : '') + (dErr ? ' DO：' + dErr : ''));
+      }
+      html += kv(degraded ? 'shed 口径（可用维度）' : 'shed 口径（两维取大）',
+        hasUsage ? usage.toLocaleString() + ' / ' + quota.toLocaleString() : '-', hasUsage && pct >= 80 ? 'bad' : null,
+        'Workers 入站请求（GraphQL）与 DO 请求（服务端计费口径估算）各自 100,000/天、UTC 0 点复位；' +
+        '完整时取两维较大值，degraded 时仅使用可用维度，不把失败维度当作 0 或正常。' +
+        'DO 估算 = 入站消息÷20 + 连接 + alarm + 非升级 HTTP；Cloudflare Dashboard 的 DO 请求是原始数，不参与阈值。' +
+        '子请求 ' + (q.subrequests == null ? '-' : q.subrequests.toLocaleString()) +
+        ' 次 / 错误 ' + (q.errors == null ? '-' : q.errors.toLocaleString()) + ' 次（Workers 维）');
       html += quotaBarHtml(pct);
-      html += kv('占比', pct + '%', pct >= 80 ? 'bad' : null);
+      html += kv('Workers 入站请求（当日）', workerTxt, wOk ? null : 'bad',
+        wErr ? 'Workers 查询失败：' + wErr : 'GraphQL workersInvocationsAdaptive；数据分钟级滞后');
+      html += kv('DO 请求（服务端计费口径估算）', doTxt, dOk ? null : 'bad',
+        dErr ? 'DO 估算失败：' + dErr : '服务端自计数：入站消息÷20 + 连接 + alarm + 非升级 HTTP；' +
+          'Cloudflare Dashboard 的 DO 请求是原始调用数（WS 消息 1:1），不参与阈值');
+      html += kv('占比', hasUsage ? pct + '%' : '-', hasUsage && pct >= 80 ? 'bad' : null);
       html += kv('距额度重置', dur(leftM * 60000) + '（UTC 0 点 / 北京 8 点）');
       if (age != null) html += kv('数据更新于', age === 0 ? '刚刚' : age + ' 分钟前' + (q.cached ? '（服务端缓存 ≤5min）' : ''));
       el.innerHTML = html;
-      var estEl = $('quota-est');
-      if (estEl) estEl.style.display = 'none';
-      var calEl = $('quota-cal');
-      if (calEl) calEl.innerHTML = kv('口径', '真实额度：Cloudflare GraphQL（Account Analytics: Read），缓存 5 分钟', null,
-        '查询失败时自动回退自观测估算，不影响总览页可用性');
-      layoutMasonry(); // 真实模式卡片变高，重排瀑布流
+      if (estEl) estEl.style.display = degraded ? '' : 'none';
+      if (calEl) calEl.innerHTML = degraded
+        ? kv('口径', 'Cloudflare 可用维度 + 下方 DO 侧当日服务端估算', 'warn',
+          'degraded：失败维度明确标为不可用；DO 估算不含 Worker 入口请求，不能补齐缺失的 Workers 维度')
+        : kv('口径', '真实额度：Workers GraphQL + DO 服务端计费估算取大，缓存 5 分钟', null,
+          'Workers 维来自 Cloudflare GraphQL（Account Analytics: Read）；DO 维为服务端自计数估算' +
+          '（消息÷20+连接+alarm+HTTP）。查询失败时回退 DO 侧当日估算，不影响总览页可用性');
+      layoutMasonry(); // 异步替换后卡片高度变化，重排瀑布流
     } else if (q.source === 'unavailable') {
-      el.innerHTML = kv('真实额度', '查询失败，当前显示估算', 'bad',
-        '原因：' + (q.error || '未知') + '。请检查 CF_ACCOUNT_ID / CF_API_TOKEN（wrangler secret put）及其权限（Account Analytics: Read）');
+      var failureParts = [];
+      if (q.error) failureParts.push(String(q.error).slice(0, 120));
+      if (wErr) failureParts.push('Workers：' + wErr);
+      if (dErr) failureParts.push('DO：' + dErr);
+      var failure = failureParts.length ? failureParts.join('；') : '未知';
+      el.innerHTML = kv('真实额度', '不可用（degraded），保留下方 DO 侧当日服务端估算', 'bad',
+        '请检查 CF_ACCOUNT_ID / CF_API_TOKEN 及 Account Analytics: Read 权限') +
+        kv('失败原因', failure, 'bad');
+      if (estEl) estEl.style.display = '';
+      if (calEl) calEl.innerHTML = selfQuotaCalHtml();
       layoutMasonry();
     }
   }).catch(function () { /* 静默：保留估算显示（404 时 api 已有统一语义） */ });
@@ -1275,7 +1390,7 @@ function refreshQuotaCard(force) {
 function unconfHintHtml(kind) {
   var text = kind === 'trend'
     ? '未启用：未绑定 Analytics Engine 或未配置 CF 凭证（CF_ACCOUNT_ID / CF_API_TOKEN）'
-    : '未配置 CF 凭证（CF_ACCOUNT_ID / CF_API_TOKEN），显示自观测估算';
+    : '未配置 CF 凭证（CF_ACCOUNT_ID / CF_API_TOKEN），显示仅含 DO 侧的服务端当日估算（不含 Worker 入口）';
   return '<div class="empty">' + esc(text) +
     '。<a href="javascript:void(0)" data-recheck="' + kind + '" onclick="unconfRecheck(this.dataset.recheck)">重新检测</a></div>';
 }
@@ -1286,20 +1401,22 @@ function unconfRecheck(kind) {
   if (el) el.innerHTML = '<div class="empty">检测中…</div>';
   refreshQuotaCard(true);
 }
-/** 额度 shed 横幅（v1.7 A5）：OVERVIEW.stats.shed 驱动；手动清除后刷新状态 */
+/** 额度 shed 横幅（v1.7 A5）：OVERVIEW.shed（/api/state 顶层字段）驱动。
+ * v1.7.1 修复：此前误读 OVERVIEW.stats.shed（顶层字段不在 stats 内）——
+ * 横幅从未渲染、手动清除按钮不可达，正是生产实测 DO 额度耗尽事故中
+ * 「逃生门最先断」的一环。 */
 function updateShedBanner() {
   var el = document.getElementById('quota-shed');
   if (!el) return;
-  var st = OVERVIEW && OVERVIEW.stats;
-  if (!(st && st.shed)) { el.innerHTML = ''; return; }
+  if (!(OVERVIEW && OVERVIEW.shed === true)) { el.innerHTML = ''; return; }
   el.innerHTML = '<div class="empty"><b>额度降级（shed）已激活</b>：当日用量触顶，新连接被 429 拒绝' +
     '（已建立的会话不受影响，UTC 0 点复位自动恢复；详见部署手册 FAQ）。' +
     '<a href="javascript:void(0)" data-shed="clear" onclick="shedClear()">手动清除</a></div>';
 }
 function shedClear() {
-  if (!window.confirm('手动清除额度 shed？清除后新连接恢复接入；若用量仍触顶，下一轮检查（15 分钟内）会重新激活。')) return;
+  if (!window.confirm('手动清除额度 shed？清除后新连接逐步恢复接入（边缘缓存最长约 30 秒）；若用量仍触顶，下一轮检查（15 分钟内）可能重新激活。')) return;
   post('/api/shed/clear', {}).then(function () {
-    loadTab(); // 清除后刷新状态（横幅随 OVERVIEW.stats.shed 消失）
+    loadTab(); // 清除后刷新状态（横幅随 OVERVIEW.shed 消失）
   }).catch(function (e) {
     window.alert('清除失败：' + (e && e.message ? e.message : '未知错误'));
   });
@@ -1361,7 +1478,7 @@ function drawTrends(j) {
   var padL = 34, padR = 46, padT = 14, padB = 22;
   var t0 = pts[0].t, t1 = pts[pts.length - 1].t;
   if (t1 <= t0) t1 = t0 + 1;
-  var maxPeersRaw = 1, maxRateRaw = 1;
+  var maxPeersRaw = 0, maxRateRaw = 0;
   for (var i = 0; i < pts.length; i++) {
     if (pts[i].peers > maxPeersRaw) maxPeersRaw = pts[i].peers;
     if (pts[i].msgsPerMin > maxRateRaw) maxRateRaw = pts[i].msgsPerMin;
@@ -1369,7 +1486,7 @@ function drawTrends(j) {
   var maxPeers = Math.max(4, Math.ceil(maxPeersRaw / 2) * 2);       // 偶数刻度
   var maxRate = Math.max(20, Math.ceil(maxRateRaw / 10) * 10);      // 10 的倍数刻度
   var iw = W - padL - padR, ih = H - padT - padB;
-  var xAt = function (i2) { return padL + i2 / (pts.length - 1) * iw; };
+  var xAt = function (i2) { return padL + (pts.length > 1 ? i2 / (pts.length - 1) : 0.5) * iw; };
   var yP = function (v) { return padT + (1 - v / maxPeers) * ih; };
   var yR = function (v) { return padT + (1 - v / maxRate) * ih; };
   var fmtT = TREND_WIN === '7d'
@@ -1415,7 +1532,7 @@ function drawTrends(j) {
   chartBox.onmousemove = function (ev) {
     var rect = chartBox.getBoundingClientRect();
     var mx = ev.clientX - rect.left;
-    var idx = Math.round((mx - padL) / iw * (pts.length - 1));
+    var idx = pts.length === 1 ? 0 : Math.round((mx - padL) / iw * (pts.length - 1));
     idx = Math.max(0, Math.min(pts.length - 1, idx));
     var d = pts[idx];
     var x = xAt(idx);
@@ -1532,14 +1649,25 @@ document.addEventListener('click', function (e) {
 
 function doAction(act, payloads) {
   var done = function (r) {
-    toast(actLabel(act) + ' 完成' + (r && r.notFound && r.notFound.length ? '（部分未找到）' : ''));
+    var results = Array.isArray(r) ? r : [r];
+    var failed = results.find(function (x) { return x && x.ok === false; });
+    if (failed) {
+      toast(actLabel(act) + ' 失败：' + (failed.error || '服务端拒绝'), true);
+      loadTab();
+      return;
+    }
+    if (results.some(function (x) { return x && x.pendingGlobal === true; })) {
+      toast(actLabel(act) + ' 已排队，稍后同步');
+    } else {
+      toast(actLabel(act) + ' 完成' + (r && r.notFound && r.notFound.length ? '（部分未找到）' : ''));
+    }
     refreshSideCounters();
     loadTab();
   };
   var fail = function (err) { toast(actLabel(act) + ' 失败：' + err.message, true); loadTab(); };
   if (act === 'del-group') {
     var keys = payloads.map(function (p) { return p.groupKey; });
-    if (!confirm('删除 ' + keys.length + ' 个分组？\\n将断开其全部节点连接并清除路由数据；\\n对应网络名将进入黑名单（可在「黑名单」页解除）。')) return;
+    if (!confirm('删除 ' + keys.length + ' 个分组？\\n将断开其全部节点连接并清除路由数据；\\n对应网络名+摘要将进入黑名单（可在「黑名单」页解除）。')) return;
     post('/api/group/delete', { groupKeys: keys }).then(done).catch(fail);
   } else if (act === 'kick') {
     if (!confirm('踢出 ' + payloads.length + ' 个节点？\\n被踢出的 PeerId 将进入黑名单（可在「黑名单」页解除）。')) return;
@@ -1562,7 +1690,7 @@ function doAction(act, payloads) {
     if (!confirm('断开 ' + payloads.length + ' 个连接？\\n已知客户端 IP 将进入黑名单（可在「黑名单」页解除）。')) return;
     post('/api/socket/close', { socketIds: payloads.map(function (p) { return p.socketId; }) }).then(done).catch(fail);
   } else if (act === 'del-digest') {
-    if (!confirm('删除 ' + payloads.length + ' 条摘要注册？\\n将解除对应网络名注册并清除使用该摘要的分组；\\n对应网络名将进入黑名单（可在「黑名单」页解除）。')) return;
+    if (!confirm('删除 ' + payloads.length + ' 条摘要注册？\\n将解除对应网络名注册并清除使用该摘要的分组；\\n对应网络名+摘要将进入黑名单（可在「黑名单」页解除）。')) return;
     post('/api/digest/delete', { networkNames: payloads.map(function (p) { return p.networkName; }) }).then(done).catch(fail);
   } else if (act === 'del-record') {
     if (!confirm('删除 ' + payloads.length + ' 条记录？')) return;
@@ -1665,8 +1793,10 @@ $('tokenLock').onclick = function () {
 function saveTokenFrom(v) {
   // 初始化会把输入框预填为圆点（表示"已保存"）；此时直接点保存应沿用已存令牌，
   // 而不是把圆点存进去（圆点是非 ISO-8859-1 字符，会导致后续 fetch 全部失败）
-  if ((v || '').trim() === '••••••••') v = localStorage.getItem('et_admin_token') || '';
-  localStorage.setItem('et_admin_token', (v || '').trim());
+  if ((v || '').trim() === '••••••••') v = readToken();
+  memToken = (v || '').trim();
+  memTokenAuthoritative = true;
+  lsSet('et_admin_token', memToken);
   OVERVIEW = null;
   QUOTA_UNCONF = false; TREND_UNCONF = false; // 新会话重新检测额度/趋势
   loadTab().then(refreshSideCounters);
@@ -1749,7 +1879,7 @@ $('auto').onchange = onAutoToggle;
     document.head.appendChild(link);
   }
 })();
-if (localStorage.getItem('et_admin_token')) { $('token').value = '••••••••'; }
+if (readToken()) { $('token').value = '••••••••'; }
 window.addEventListener('resize', function () { layoutMasonry(); drawTrends(window.__trendLast); });
 applyTheme();
 applyAccent();

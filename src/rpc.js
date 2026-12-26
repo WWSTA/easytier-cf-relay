@@ -21,7 +21,7 @@ import {
 } from './proto.js';
 import { buildPacket } from './packet.js';
 import {
-  extractRawPeerInfos, buildSyncRouteInfoRequestBytes,
+  inspectSyncRouteInfo, buildSyncRouteInfoRequestBytes,
 } from './wire.js';
 
 export { protoTypes };
@@ -176,7 +176,7 @@ export function encodeRoutePush(push) {
  * @returns {object|null|false} null=片已收下等后续片；false=校验拒绝；object=合并后的
  *   单包（或原样直通的 total_pieces==1 / legacy 包）
  */
-export function mergeRpcPieces(ctx, header, p) {
+export function mergeRpcPieces(ctx, header, p, scope = {}) {
   const total = Number(p.totalPieces) || 0;
   const idx = Number(p.pieceIdx) || 0;
   if (total === 0 && idx === 0) return p; // 官方 legacy 直通（packet.rs:106-108）
@@ -192,7 +192,10 @@ export function mergeRpcPieces(ctx, header, p) {
   if (total === 1) return p; // 单片直通（body 尺寸已由上层 4009 约束）
 
   const txn = longToString(p.transactionId);
-  const key = header.fromPeerId + ':' + txn;
+  // 同一 DO 内不同连接、分组及请求/响应方向可合法复用 from+txn，事务槽必须全维隔离。
+  const key = [
+    scope.socketId ?? 'legacy', scope.groupKey ?? '', scope.direction ?? '', header.fromPeerId, txn,
+  ].join(':');
   const now = Date.now();
   const m = ctx.rpcMerger || (ctx.rpcMerger = new Map());
   // TTL 淘汰（官方 server 10s 同款），计入拒绝
@@ -282,7 +285,9 @@ export async function handleRpcRequest(ctx, ws, header, payload) {
   }
 
   // v1.7 B9：RPC 分片重组——null=片已收下等后续片；false=校验拒绝
-  const mergedReq = mergeRpcPieces(ctx, header, rpcPacket);
+  const mergedReq = mergeRpcPieces(ctx, header, rpcPacket, {
+    socketId: ws._socketId, groupKey: ws._groupKey, direction: 'req',
+  });
   if (mergedReq === null) return true;
   if (mergedReq === false) return false;
   rpcPacket = mergedReq;
@@ -350,6 +355,15 @@ async function handleSyncRouteInfo(ctx, ws, header, rpcPacket, innerBody) {
   const groupKey = ws._groupKey;
   const fromPeerId = header.fromPeerId;
 
+  const maxSyncItems = ctx.config.maxSyncItems ?? MAX_SYNC_ITEMS;
+  const scanned = inspectSyncRouteInfo(innerBody, maxSyncItems);
+  if (scanned.overflow) {
+    if (ctx.counters) ctx.counters.routeFlooded = (ctx.counters.routeFlooded || 0) + 1;
+    ctx.log.warn(`route flood guard: >${maxSyncItems} items from=${fromPeerId}, closing before protobuf decode (4009)`);
+    if (ctx.close) ctx.close(ws, WS_CLOSE.ROUTE_FLOOD, 'route flood', 'route-flood');
+    return;
+  }
+
   let req;
   try {
     req = types.SyncRouteInfoRequest.decode(innerBody);
@@ -367,25 +381,22 @@ async function handleSyncRouteInfo(ctx, ws, header, rpcPacket, innerBody) {
   if (typeof req.isInitiator === 'boolean' && fromPeerId === ws._peerId) {
     ws._weAreInitiator = !req.isInitiator;
   }
-  // 对端会话 id 更新走统一入口（与 RpcResp 路径同一处重置）：客户端不断线重开会话时，
-  // 只更新 id 会残留旧增量状态（sentVersions/签名/foreignVer），
-  // 重启后的空表客户端将收不到已"sent"版本的路由与 connBitmap
-  pm.onRouteSessionAck(groupKey, fromPeerId, req.mySessionId);
-
-  // 提取原始 RoutePeerInfo 字节（未知字段保留），与解码后的 items 一一对应
-  const rawItems = extractRawPeerInfos(innerBody);
-
-  // 资源滥用防线：单帧条目数上限。默认 256 = 默认房间 64 peer 的 4× 余量，
-  // 超出整帧拒绝（close 4009，与入站超大消息同类语义）。
+  // raw 与 decode 共用上方有界预扫描；扫描失败的兼容路径仍保留解码后数量闸。
+  const rawItems = scanned.rawItems;
   const items = (req.peerInfos && req.peerInfos.items) || [];
-  const maxSyncItems = ctx.config.maxSyncItems ?? MAX_SYNC_ITEMS;
   if (maxSyncItems > 0 && items.length > maxSyncItems) {
     if (ctx.counters) ctx.counters.routeFlooded = (ctx.counters.routeFlooded || 0) + 1;
-    ctx.log.warn(
-      `route flood guard: ${items.length} items > ${maxSyncItems} from=${fromPeerId}, closing (4009)`
-    );
-    if (ctx.close) ctx.close(ws, WS_CLOSE.ROUTE_FLOOD, 'route flood');
+    ctx.log.warn(`route flood guard: ${items.length} items > ${maxSyncItems} from=${fromPeerId}, closing (4009)`);
+    if (ctx.close) ctx.close(ws, WS_CLOSE.ROUTE_FLOOD, 'route flood', 'route-flood');
     return;
+  }
+
+  // 不为“未知非直连身份 + 空同步”创建状态。多跳身份须已由有界路由表登记，
+  // 或在本帧携带可接受的有效自描述；session 自身另有硬上限与 TTL 兜底。
+  const knownTransit = !!pm.getGroup(groupKey)?.infos.has(fromPeerId)
+    || items.some((info) => info && info.peerId === fromPeerId);
+  if (fromPeerId === ws._peerId || knownTransit) {
+    pm.onRouteSessionAck(groupKey, fromPeerId, req.mySessionId);
   }
 
   // 合并对端上报的 peer 信息。
@@ -394,6 +405,8 @@ async function handleSyncRouteInfo(ctx, ws, header, rpcPacket, innerBody) {
   // 批量路径：bump / emit 由本函数在循环后每帧一次（逐条 bump 为 O(n²)），
   // 审计记录按帧聚合（单帧新增超阈值合并为一条，防洪泛挤爆 routes 记录环）。
   let hasNew = false;
+  let changedAny = false;
+  let changedBytes = 0;
   const newEntries = [];
   let oversized = 0;
   let capped = 0;
@@ -405,11 +418,17 @@ async function handleSyncRouteInfo(ctx, ws, header, rpcPacket, innerBody) {
       // 经他人连接转发的子节点身份——父替子自报不得标 direct，否则绕过幽灵清理
       // 且阻断 transit 纠正）。reporterPid 同为连接身份：父连接断开时其转发的
       // 子节点 transit 条目随幽灵防线一并清除（与 pre-B10 行为一致）
-      const source = info.peerId === ws._peerId ? 'direct' : 'transit';
+      const source = info.peerId === ws._peerId && fromPeerId === ws._peerId ? 'direct' : 'transit';
       // 幽灵防线：reporterPid 让 PeerManager 追踪 transit 条目来源，
       // 上报者断开后其上报的无主条目立即清除
       const r = pm.updatePeerInfo(groupKey, info, rawItems ? rawItems[i] : null, source, ws._peerId,
         { deferBump: true, deferEmit: true });
+      if (r.changed) {
+        changedAny = true;
+        changedBytes += rawItems && rawItems[i]
+          ? rawItems[i].length
+          : types.RoutePeerInfo.encode(info).finish().length;
+      }
       if (r.isNew) {
         hasNew = true;
         newEntries.push({ peerId: info.peerId, source });
@@ -427,7 +446,10 @@ async function handleSyncRouteInfo(ctx, ws, header, rpcPacket, innerBody) {
       }
     }
   }
-  if (hasNew) pm.bumpAllConnVersions(groupKey);
+  if (changedAny) {
+    pm.bumpAllConnVersions(groupKey);
+    if (ctx.markDirty) ctx.markDirty();
+  }
   if (newEntries.length > ROUTE_ADD_AGGREGATE_THRESHOLD) {
     pm._emit({
       kind: 'routes-add-batch', groupKey, count: newEntries.length, reporter: fromPeerId,
@@ -467,9 +489,20 @@ async function handleSyncRouteInfo(ctx, ws, header, rpcPacket, innerBody) {
   // 回推本端路由（客户端会话变化时自动全量）
   ctx.pushRoute(ws, false);
 
-  // 拓扑有新增成员时广播其余成员
-  if (hasNew) {
-    ctx.broadcast(groupKey, fromPeerId);
+  // 新增及已有路由的版本/routeId 变化都需要传播；单纯重复刷新不广播。
+  // 变更条目字节先过每连接令牌桶，再用 250ms 合并窗消除逐帧 N×N 扇出。
+  if (changedAny) {
+    const charged = ctx.chargeRouteSync
+      ? ctx.chargeRouteSync(ws, changedBytes, groupKey, fromPeerId)
+      : true;
+    if (charged) {
+      if (ctx.broadcastSoon) ctx.broadcastSoon(groupKey, fromPeerId);
+      else ctx.broadcast(groupKey, fromPeerId);
+    } else {
+      if (ctx.counters) ctx.counters.routeSyncDeferred = (ctx.counters.routeSyncDeferred || 0) + 1;
+      // 路由状态与版本已提交；挂既有短 alarm，由合并推送兜底，绝不丢状态。
+      if (ctx.markDirty) ctx.markDirty();
+    }
   }
 }
 
@@ -489,6 +522,12 @@ async function handleReportPeers(ctx, ws, header, rpcPacket, innerBody) {
   // 加固：上报者身份以连接注册的 header.fromPeerId 为准（连接级鉴权），
   // 内层 my_peer_id 不一致时覆盖（防冒名上报他人直连表）。
   const reporter = header.fromPeerId;
+  // B10 允许多跳身份转发，但 PeerCenter 条目只能来自本连接或已登记的路由身份。
+  // 未知身份先同步路由再上报，不能借 ReportPeers 绕过路由上限制造房间级内存状态。
+  if (reporter !== ws._peerId && !ctx.pm.getGroup(ws._groupKey)?.infos.has(reporter)) {
+    ctx.log.debug(`ReportPeers rejected for unknown identity from=${reporter}`);
+    return;
+  }
   if (Number(req.myPeerId) !== reporter) {
     ctx.log.warn(
       `ReportPeers my_peer_id=${req.myPeerId} != conn peer=${reporter}, overriding`
@@ -500,15 +539,18 @@ async function handleReportPeers(ctx, ws, header, rpcPacket, innerBody) {
   const directPeers = {};
   const src = (req.peerInfos && req.peerInfos.directPeers) || {};
   const capDirect = ctx.config.maxDirectPeersReport ?? MAX_DIRECT_PEERS_REPORT;
+  const sourceEntries = Object.entries(src);
+  let directCount = 0;
   let truncated = 0;
-  for (const [pid, info] of Object.entries(src)) {
-    if (capDirect > 0 && Object.keys(directPeers).length >= capDirect) {
-      truncated = Object.keys(src).length - capDirect;
+  for (const [pid, info] of sourceEntries) {
+    if (capDirect > 0 && directCount >= capDirect) {
+      truncated = sourceEntries.length - capDirect;
       break;
     }
     directPeers[String(pid)] = {
       ...(info && typeof info.latencyMs === 'number' ? { latencyMs: info.latencyMs } : {}),
     };
+    directCount += 1;
   }
   if (truncated > 0) {
     ctx.log.warn(
@@ -571,19 +613,28 @@ async function handleGetGlobalPeerMap(ctx, ws, header, rpcPacket, innerBody) {
     return;
   }
 
+  const maxMessageBytes = ctx.config.maxMessageBytes || 131072;
+  const budget = {
+    maxEntries: Math.max(1, Math.floor(maxMessageBytes / 64)),
+    maxDirectTotal: Math.max(64, Math.floor(maxMessageBytes / 48)),
+  };
+  let snapshot = ctx.pm.buildGlobalPeerMapSnapshot(groupKey, budget);
+  const truncated = snapshot.__truncated === true;
   let digest;
-  let snapshot;
-  if (pc.dirty) {
-    snapshot = ctx.pm.buildGlobalPeerMapSnapshot(groupKey);
+  if (pc.dirty || truncated) {
     digest = await computePeerCenterDigest(snapshot);
-    pc.digest = digest;
-    pc.dirty = false;
+    if (!truncated) {
+      pc.digest = digest;
+      pc.dirty = false;
+    }
   } else {
-    // 未脏：复用缓存摘要，快照浅拷贝仅用于编码
-    snapshot = ctx.pm.buildGlobalPeerMapSnapshot(groupKey);
     digest = pc.digest;
   }
-  const resp = buildRpcResponse({
+  if (truncated) {
+    if (ctx.counters) ctx.counters.peerMapTruncated = (ctx.counters.peerMapTruncated || 0) + 1;
+    ctx.log.warn(`GetGlobalPeerMap response truncated to ${maxMessageBytes}B budget from=${header.fromPeerId}`);
+  }
+  let resp = buildRpcResponse({
     fromPeer: ctx.config.serverPeerId,
     toPeer: header.fromPeerId,
     reqPacket: rpcPacket,
@@ -592,7 +643,21 @@ async function handleGetGlobalPeerMap(ctx, ws, header, rpcPacket, innerBody) {
       message: { globalPeerMap: snapshot, digest: toU64Long(digest) },
     },
   });
-  ctx.send(ws, buildZC(ctx, header.fromPeerId, PacketType.RpcResp, resp));
+  let framed = buildZC(ctx, header.fromPeerId, PacketType.RpcResp, resp);
+  if (framed.length > maxMessageBytes) {
+    // 保守预算后仍可能因长 peerId/延迟字段超出：在发送前退为空重同步响应，
+    // 不再把 2MiB 级对象交给 _send 末端丢弃。截断视图不污染全量 digest 缓存。
+    if (ctx.counters) ctx.counters.peerMapTruncated = (ctx.counters.peerMapTruncated || 0) + 1;
+    pc.dirty = true;
+    resp = buildRpcResponse({
+      fromPeer: ctx.config.serverPeerId,
+      toPeer: header.fromPeerId,
+      reqPacket: rpcPacket,
+      innerMessage: { type: 'GetGlobalPeerMapResponse', message: { globalPeerMap: {}, digest: toU64Long(0) } },
+    });
+    framed = buildZC(ctx, header.fromPeerId, PacketType.RpcResp, resp);
+  }
+  ctx.send(ws, framed);
 }
 
 /**
@@ -607,7 +672,9 @@ export function handleRpcResponse(ctx, ws, header, payload) {
     return;
   }
   // v1.7 B9：RPC 分片重组（与请求路径同一语义；null=等后续片 / false=拒绝）
-  const mergedResp = mergeRpcPieces(ctx, header, rpcPacket);
+  const mergedResp = mergeRpcPieces(ctx, header, rpcPacket, {
+    socketId: ws._socketId, groupKey: ws._groupKey, direction: 'resp',
+  });
   if (mergedResp === null || mergedResp === false) return;
   rpcPacket = mergedResp;
   const service = serviceNameOf(rpcPacket.descriptor);
@@ -640,7 +707,9 @@ export function handleRpcResponse(ctx, ws, header, payload) {
         ws._lastSessionResetAt = now;
         if (ctx.saveAttachment) ctx.saveAttachment(ws); // 戳随 attachment 持久化
       }
-      ctx.pm.onRouteSessionAck(ws._groupKey, header.fromPeerId, resp.sessionId);
+      if (header.fromPeerId === ws._peerId || s || ctx.pm.getGroup(ws._groupKey)?.infos.has(header.fromPeerId)) {
+        ctx.pm.onRouteSessionAck(ws._groupKey, header.fromPeerId, resp.sessionId);
+      }
     }
   } catch {
     // ignore
