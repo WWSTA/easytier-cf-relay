@@ -453,6 +453,8 @@ function $(id){ return document.getElementById(id); }
  */
 // 只转义 < > & "（不转义单引号）——属性注入一律使用双引号是本文件的安全惯例
 function esc(s){ var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML.replace(/"/g, '&quot;'); }
+// 虚拟 IPv4（EasyTier 组网内地址）单元格：等宽字体展示可选中复制；缺失（未配置 --ipv4 或尚未上报）显示 "-"
+function ipCell(ip, tip){ if (!ip) return '-'; return '<code' + (tip ? ' title="' + esc(tip) + '"' : '') + '>' + esc(ip) + '</code>'; }
 function fmt(t){ return t ? new Date(t).toLocaleTimeString() : '-'; }
 function dur(ms){ if (ms == null) return '-'; var s = Math.floor(ms / 1000); if (s < 60) return s + 's'; if (s < 3600) return Math.floor(s / 60) + 'm' + (s % 60) + 's'; return Math.floor(s / 3600) + 'h' + Math.floor((s % 3600) / 60) + 'm'; }
 function toast(msg, isErr){ var t = $('toast'); t.textContent = msg; t.className = isErr ? 'err' : ''; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(function(){ t.style.display = 'none'; }, 3500); }
@@ -845,8 +847,8 @@ function renderTable(s) {
   var h = '<div class="tablewrap"><table><thead><tr>';
   h += '<th style="width:34px"><input type="checkbox" id="selall" title="全选本页"' + (TAB === 'records' && REC_TYPE === 'admin' ? ' disabled' : '') + '></th>';
   if (TAB === 'groups') h += '<th>网络名</th><th>在线节点</th><th>路由条目</th><th>互联条目</th><th>空闲时长</th><th>分组 Key</th><th>操作</th>';
-  if (TAB === 'peers') h += '<th>分组</th><th>PeerId</th><th class="col-opt">连接时间</th><th>最近活动</th><th>操作</th>';
-  if (TAB === 'routes') h += '<th>分组</th><th>PeerId</th><th>主机名</th><th class="col-opt">版本</th><th class="col-opt">EasyTier 版本</th><th>来源</th><th>状态</th><th>最后更新</th><th>操作</th>';
+  if (TAB === 'peers') h += '<th>分组</th><th>PeerId</th><th>虚拟 IPv4</th><th class="col-opt">连接时间</th><th>最近活动</th><th>操作</th>';
+  if (TAB === 'routes') h += '<th>分组</th><th>PeerId</th><th>主机名</th><th>虚拟 IPv4</th><th class="col-opt">版本</th><th class="col-opt">EasyTier 版本</th><th>来源</th><th>状态</th><th>最后更新</th><th>操作</th>';
   if (TAB === 'peercenter') h += '<th>分组</th><th>上报方 PeerId</th><th>直连节点</th><th>最近上报</th><th>操作</th>';
   if (TAB === 'sockets') h += '<th>ID</th><th>PeerId</th><th>分组</th><th>已握手</th><th>客户端 IP</th><th class="col-opt">连接时间</th><th>最近活动</th><th>操作</th>';
   if (TAB === 'digests') h += '<th>网络名</th><th>摘要</th><th>分组存在</th><th>操作</th>';
@@ -861,7 +863,7 @@ function renderTable(s) {
         '</td><td>' + (it.emptyForMs == null ? '-' : dur(it.emptyForMs)) + '</td><td><code>' + esc(it.key) + '</code></td>' +
         '<td>' + actionBtn('删除分组', 'del-group', { groupKey: it.key }) + '</td>';
     } else if (TAB === 'peers') {
-      h += '<td>' + esc(it.networkName) + '</td><td>' + esc(it.peerId) + '</td><td class="col-opt">' + fmt(it.connectedAt) +
+      h += '<td>' + esc(it.networkName) + '</td><td>' + esc(it.peerId) + '</td><td>' + ipCell(it.ipv4) + '</td><td class="col-opt">' + fmt(it.connectedAt) +
         '</td><td>' + fmt(it.lastSeen) + '</td>' +
         '<td>' + actionBtn('踢出', 'kick', { groupKey: it.groupKey, peerId: it.peerId }) + '</td>';
     } else if (TAB === 'routes') {
@@ -869,6 +871,7 @@ function renderTable(s) {
         : (it.connected ? '<span class="tag on">在线</span>'
           : '<span class="tag off">离线</span>');
       h += '<td>' + esc(it.networkName) + '</td><td>' + esc(it.peerId) + '</td><td>' + esc(it.hostname || '-') +
+        '</td><td>' + ipCell(it.ipv4, it.source === 'transit' ? '由其他节点转述，非本人自报' : '') +
         '</td><td class="col-opt">' + esc(it.version) + '</td><td class="col-opt">' + esc(it.easytierVersion || '-') +
         '</td><td><span class="tag ' + esc(it.source) + '">' + esc(it.source) + '</span></td><td>' + stTag +
         '</td><td>' + dur(it.ageMs) + ' 前</td>' +
