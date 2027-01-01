@@ -968,6 +968,7 @@ export class PeerManager {
             groupKey: gk,
             networkName,
             peerId: pid,
+            ipv4: ipv4ToString(g.infos.get(pid)),
             connectedAt: ws?._connectedAt ?? null,
             lastSeen: ws ? getLastSeen(ws) : null,
           });
@@ -1006,6 +1007,7 @@ export class PeerManager {
             networkName,
             peerId: pid,
             hostname: info.hostname || '',
+            ipv4: ipv4ToString(info),
             version: Number(info.version) || 0,
             source,
             connected,
@@ -1240,6 +1242,28 @@ export class PeerManager {
       throw e;
     }
   }
+}
+
+/**
+ * 提取 RoutePeerInfo 中的虚拟 IPv4（EasyTier 组网内地址）并格式化为点分十进制。
+ * proto: RoutePeerInfo.ipv4Addr（oneof，可选）→ common.Ipv4Addr { uint32 addr = 1 }，
+ * addr 按网络字节序存放（10.123.123.1 → 0x0A7B7B01）。
+ * 未配置 --ipv4（如纯中继节点）或 addr=0 时返回 null。
+ * 注意 uint32 必须用无符号位移（>>>），否则高位为 1 时（>=128.x.x.x）会得到负数。
+ */
+function ipv4ToString(info) {
+  const raw = info && info.ipv4Addr;
+  if (!raw) return null;
+  let addr = raw.addr;
+  if (addr == null) return null;
+  if (typeof addr !== 'number') {
+    if (typeof addr.toNumber === 'function') addr = addr.toNumber();
+    else if (typeof addr.low === 'number') addr = addr.low >>> 0;
+    else return null;
+  }
+  addr = addr >>> 0;
+  if (addr === 0) return null;
+  return ((addr >>> 24) & 255) + '.' + ((addr >>> 16) & 255) + '.' + ((addr >>> 8) & 255) + '.' + (addr & 255);
 }
 
 /** 从 groupKey 还原网络名：key = "<网络名>:<hex 摘要>"，hex 不含冒号 */
